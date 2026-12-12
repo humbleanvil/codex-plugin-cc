@@ -1,7 +1,7 @@
 import fs from "node:fs";
 
 import { getSessionRuntimeStatus } from "./codex.mjs";
-import { getConfig, listJobs, readJobFile, resolveJobFile } from "./state.mjs";
+import { getConfig, getJob, listJobs } from "./state.mjs";
 import { SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -13,7 +13,7 @@ export function sortJobsNewestFirst(jobs) {
 }
 
 function getCurrentSessionId(options = {}) {
-  return options.env?.[SESSION_ID_ENV] ?? process.env[SESSION_ID_ENV] ?? null;
+  return options.env?.[SESSION_ID_ENV] ?? process.env.CLAUDE_CODE_SESSION_ID ?? process.env[SESSION_ID_ENV] ?? null;
 }
 
 function filterJobsForCurrentSession(jobs, options = {}) {
@@ -59,20 +59,30 @@ function isProgressBlockTitle(line) {
 }
 
 export function readJobProgressPreview(logFile, maxLines = DEFAULT_MAX_PROGRESS_LINES) {
-  if (!logFile || !fs.existsSync(logFile)) {
+  if (!logFile || !maxLines) return [];
+
+  let fd;
+  try {
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+    fd = fs.openSync(logFile, flags);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return [];
+    const size = Math.min(stat.size, 32 * 1024);
+    const buffer = Buffer.alloc(size);
+    const count = fs.readSync(fd, buffer, 0, size, stat.size - size);
+    const lines = buffer.toString("utf8", 0, count).split(/\r?\n/);
+    if (stat.size > size) lines.shift();
+    return lines
+      .map((line) => line.trimEnd())
+      .filter((line) => line.startsWith("["))
+      .map(stripLogPrefix)
+      .filter((line) => line && !isProgressBlockTitle(line))
+      .slice(-maxLines);
+  } catch {
     return [];
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
-
-  const lines = fs
-    .readFileSync(logFile, "utf8")
-    .split(/\r?\n/)
-    .map((line) => line.trimEnd())
-    .filter(Boolean)
-    .filter((line) => line.startsWith("["))
-    .map(stripLogPrefix)
-    .filter((line) => line && !isProgressBlockTitle(line));
-
-  return lines.slice(-maxLines);
 }
 
 function formatElapsedDuration(startValue, endValue = null) {
@@ -160,8 +170,9 @@ function inferLegacyJobPhase(job, progressPreview = []) {
 
 export function enrichJob(job, options = {}) {
   const maxProgressLines = options.maxProgressLines ?? DEFAULT_MAX_PROGRESS_LINES;
+  const { request, result, rendered, ownerId, ...statusFields } = job;
   const enriched = {
-    ...job,
+    ...statusFields,
     kindLabel: getJobTypeLabel(job),
     progressPreview:
       job.status === "queued" || job.status === "running" || job.status === "failed"
@@ -181,11 +192,7 @@ export function enrichJob(job, options = {}) {
 }
 
 export function readStoredJob(workspaceRoot, jobId) {
-  const jobFile = resolveJobFile(workspaceRoot, jobId);
-  if (!fs.existsSync(jobFile)) {
-    return null;
-  }
-  return readJobFile(jobFile);
+  return getJob(workspaceRoot, jobId);
 }
 
 function matchJobReference(jobs, reference, predicate = () => true) {

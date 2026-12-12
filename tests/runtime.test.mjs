@@ -7,8 +7,25 @@ import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import {
+  ensureBrokerSession,
+  loadBrokerSession,
+  sendBrokerShutdown,
+  teardownBrokerSession,
+  waitForBrokerEndpoint
+} from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
+import { steerAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
+import {
+  beginBrokerStartup,
+  getJob,
+  getBrokerSession,
+  listJobs,
+  publishBrokerSession,
+  setConfig,
+  upsertJob
+} from "../plugins/codex/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ROOT = path.join(ROOT, "plugins", "codex");
@@ -26,6 +43,45 @@ async function waitFor(predicate, { timeoutMs = 5000, intervalMs = 50 } = {}) {
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
   throw new Error("Timed out waiting for condition.");
+}
+
+function seedStateFromJson(cwd, serializedState) {
+  const state = JSON.parse(serializedState);
+  for (const [key, value] of Object.entries(state.config ?? {})) {
+    setConfig(cwd, key, value);
+  }
+  for (const original of state.jobs ?? []) {
+    let job = original;
+    const sidecar = path.join(resolveStateDir(cwd), "jobs", `${original.id}.json`);
+    if (fs.existsSync(sidecar)) {
+      try {
+        job = { ...JSON.parse(fs.readFileSync(sidecar, "utf8")), ...original };
+      } catch {}
+    }
+    if (["queued", "running"].includes(job.status)) {
+      job = {
+        ...job,
+        updatedAt: new Date().toISOString(),
+        heartbeatAt: Date.now()
+      };
+    }
+    upsertJob(cwd, job);
+  }
+}
+
+function seedBrokerSession(cwd, session) {
+  const ownerId = "runtime-test-owner";
+  const claim = beginBrokerStartup(cwd, { ownerId });
+  return publishBrokerSession(cwd, {
+    ownerId,
+    epoch: claim.epoch,
+    generation: claim.generation,
+    session: { ...session, ownerId, epoch: claim.epoch, generation: claim.generation }
+  });
+}
+
+function loadState(cwd) {
+  return { jobs: listJobs(cwd) };
 }
 
 test("setup reports ready when fake codex is installed and authenticated", () => {
@@ -471,7 +527,7 @@ test("review logs reasoning summaries and review output to the job log", () => {
 
   assert.equal(result.status, 0, result.stderr);
   const stateDir = resolveStateDir(repo);
-  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+  const state = loadState(repo);
   const log = fs.readFileSync(state.jobs[0].logFile, "utf8");
   assert.match(log, /Reasoning summary/);
   assert.match(log, /Reviewed the changed files and checked the likely regression paths/);
@@ -509,9 +565,7 @@ test("task-resume-candidate returns the latest rescue thread from the current se
   const jobsDir = path.join(stateDir, "jobs");
   fs.mkdirSync(jobsDir, { recursive: true });
 
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
+  seedStateFromJson(workspace, `${JSON.stringify(
       {
         version: 1,
         config: { stopReviewGate: false },
@@ -550,9 +604,7 @@ test("task-resume-candidate returns the latest rescue thread from the current se
       },
       null,
       2
-    )}\n`,
-    "utf8"
-  );
+    )}\n`);
 
   const result = run("node", [SCRIPT, "task-resume-candidate", "--json"], {
     cwd: workspace,
@@ -625,9 +677,7 @@ test("task --resume-last ignores running tasks from other Claude sessions", () =
 
   const stateDir = resolveStateDir(repo);
   fs.mkdirSync(path.join(stateDir, "jobs"), { recursive: true });
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
+  seedStateFromJson(repo, `${JSON.stringify(
       {
         version: 1,
         config: { stopReviewGate: false },
@@ -646,9 +696,7 @@ test("task --resume-last ignores running tasks from other Claude sessions", () =
       },
       null,
       2
-    )}\n`,
-    "utf8"
-  );
+    )}\n`);
 
   const env = {
     ...buildEnv(binDir),
@@ -800,7 +848,7 @@ test("task logs reasoning summaries and assistant messages to the job log", () =
 
   assert.equal(result.status, 0, result.stderr);
   const stateDir = resolveStateDir(repo);
-  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+  const state = loadState(repo);
   const log = fs.readFileSync(state.jobs[0].logFile, "utf8");
   assert.match(log, /Reasoning summary/);
   assert.match(log, /Inspected the prompt, gathered evidence, and checked the highest-risk paths first/);
@@ -824,7 +872,7 @@ test("task logs subagent reasoning and messages with a subagent prefix", () => {
 
   assert.equal(result.status, 0, result.stderr);
   const stateDir = resolveStateDir(repo);
-  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+  const state = loadState(repo);
   const log = fs.readFileSync(state.jobs[0].logFile, "utf8");
   assert.match(log, /Starting subagent design-challenger via collaboration tool: wait\./);
   assert.match(log, /Subagent design-challenger reasoning:/);
@@ -872,7 +920,7 @@ test("task ignores later subagent messages when choosing the final returned outp
   assert.equal(result.stdout, "Handled the requested task.\nTask prompt accepted.\n");
 });
 
-test("task can finish after subagent work even if the parent turn/completed event is missing", () => {
+test("task stays unknown when subagent work ends without a parent terminal event", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   installFakeCodex(binDir, "with-subagent-no-main-turn-completed");
@@ -886,8 +934,9 @@ test("task can finish after subagent work even if the parent turn/completed even
     env: buildEnv(binDir)
   });
 
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "Handled the requested task.\nTask prompt accepted.\n");
+  assert.notEqual(result.status, 0);
+  assert.doesNotMatch(result.stdout, /Handled the requested task/);
+  assert.match(`${result.stdout}\n${result.stderr}`, /unknown|exited|closed|terminal/i);
 });
 
 test("task using the shared broker still completes when Codex spawns subagents", () => {
@@ -1096,9 +1145,7 @@ test("status shows phases, hints, and the latest finished job", () => {
     "utf8"
   );
 
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
+  seedStateFromJson(workspace, `${JSON.stringify(
       {
         version: 1,
         config: { stopReviewGate: false },
@@ -1133,9 +1180,7 @@ test("status shows phases, hints, and the latest finished job", () => {
       },
       null,
       2
-    )}\n`,
-    "utf8"
-  );
+    )}\n`);
 
   const result = run("node", [SCRIPT, "status"], {
     cwd: workspace
@@ -1171,9 +1216,7 @@ test("status without a job id only shows jobs from the current Claude session", 
   fs.writeFileSync(currentLog, "[2026-03-18T15:30:00.000Z] Reviewer started: current changes\n", "utf8");
   fs.writeFileSync(otherLog, "[2026-03-18T15:31:00.000Z] Reviewer started: old changes\n", "utf8");
 
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
+  seedStateFromJson(workspace, `${JSON.stringify(
       {
         version: 1,
         config: { stopReviewGate: false },
@@ -1212,9 +1255,7 @@ test("status without a job id only shows jobs from the current Claude session", 
       },
       null,
       2
-    )}\n`,
-    "utf8"
-  );
+    )}\n`);
 
   const result = run("node", [SCRIPT, "status"], {
     cwd: workspace,
@@ -1240,9 +1281,7 @@ test("status preserves adversarial review kind labels", () => {
   const logFile = path.join(jobsDir, "review-adv.log");
   fs.writeFileSync(logFile, "[2026-03-18T15:30:00.000Z] Reviewer started: adversarial review\n", "utf8");
 
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
+  seedStateFromJson(workspace, `${JSON.stringify(
       {
         version: 1,
         config: { stopReviewGate: false },
@@ -1277,9 +1316,7 @@ test("status preserves adversarial review kind labels", () => {
       },
       null,
       2
-    )}\n`,
-    "utf8"
-  );
+    )}\n`);
 
   const result = run("node", [SCRIPT, "status"], {
     cwd: workspace
@@ -1315,9 +1352,7 @@ test("status --wait times out cleanly when a job is still active", () => {
     "utf8"
   );
 
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
+  seedStateFromJson(workspace, `${JSON.stringify(
       {
         version: 1,
         config: { stopReviewGate: false },
@@ -1337,9 +1372,7 @@ test("status --wait times out cleanly when a job is still active", () => {
       },
       null,
       2
-    )}\n`,
-    "utf8"
-  );
+    )}\n`);
 
   const result = run("node", [SCRIPT, "status", "task-live", "--wait", "--timeout-ms", "25", "--json"], {
     cwd: workspace
@@ -1379,9 +1412,7 @@ test("result returns the stored output for the latest finished job by default", 
     "utf8"
   );
 
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
+  seedStateFromJson(workspace, `${JSON.stringify(
       {
         version: 1,
         config: { stopReviewGate: false },
@@ -1400,9 +1431,7 @@ test("result returns the stored output for the latest finished job by default", 
       },
       null,
       2
-    )}\n`,
-    "utf8"
-  );
+    )}\n`);
 
   const result = run("node", [SCRIPT, "result"], {
     cwd: workspace
@@ -1461,9 +1490,7 @@ test("result without a job id prefers the latest finished job from the current C
     "utf8"
   );
 
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
+  seedStateFromJson(workspace, `${JSON.stringify(
       {
         version: 1,
         config: { stopReviewGate: false },
@@ -1494,9 +1521,7 @@ test("result without a job id prefers the latest finished job from the current C
       },
       null,
       2
-    )}\n`,
-    "utf8"
-  );
+    )}\n`);
 
   const result = run("node", [SCRIPT, "result"], {
     cwd: workspace,
@@ -1539,7 +1564,7 @@ test("result for a finished write-capable task returns the raw Codex final respo
   assert.match(result.stdout, /Resume in Codex: codex resume thr_[a-z0-9]+/i);
 });
 
-test("cancel stops an active background job and marks it cancelled", async (t) => {
+test("cancel records intent but leaves an active job running without native terminal proof", async (t) => {
   const workspace = makeTempDir();
   const stateDir = resolveStateDir(workspace);
   const jobsDir = path.join(stateDir, "jobs");
@@ -1581,9 +1606,7 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
     ),
     "utf8"
   );
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
+  seedStateFromJson(workspace, `${JSON.stringify(
       {
         version: 1,
         config: { stopReviewGate: false },
@@ -1604,34 +1627,25 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
       },
       null,
       2
-    )}\n`,
-    "utf8"
-  );
+    )}\n`);
 
   const cancelResult = run("node", [SCRIPT, "cancel", "task-live", "--json"], {
     cwd: workspace
   });
 
   assert.equal(cancelResult.status, 0, cancelResult.stderr);
-  assert.equal(JSON.parse(cancelResult.stdout).status, "cancelled");
+  assert.equal(JSON.parse(cancelResult.stdout).status, "running");
+  assert.equal(JSON.parse(cancelResult.stdout).turnInterruptAttempted, false);
+  assert.doesNotThrow(() => process.kill(sleeper.pid, 0));
 
-  await waitFor(() => {
-    try {
-      process.kill(sleeper.pid, 0);
-      return false;
-    } catch (error) {
-      return error?.code === "ESRCH";
-    }
-  });
-
-  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
-  const cancelled = state.jobs.find((job) => job.id === "task-live");
-  assert.equal(cancelled.status, "cancelled");
-  assert.equal(cancelled.pid, null);
+  const state = loadState(workspace);
+  const pendingCancel = state.jobs.find((job) => job.id === "task-live");
+  assert.equal(pendingCancel.status, "running");
+  assert.ok(pendingCancel.cancelRequestedAt);
+  assert.equal(pendingCancel.pid, sleeper.pid);
 
   const stored = JSON.parse(fs.readFileSync(jobFile, "utf8"));
-  assert.equal(stored.status, "cancelled");
-  assert.match(fs.readFileSync(logFile, "utf8"), /Cancelled by user/);
+  assert.equal(stored.status, "running");
 });
 
 test("cancel without a job id ignores active jobs from other Claude sessions", () => {
@@ -1642,9 +1656,7 @@ test("cancel without a job id ignores active jobs from other Claude sessions", (
 
   const logFile = path.join(jobsDir, "task-other.log");
   fs.writeFileSync(logFile, "", "utf8");
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
+  seedStateFromJson(workspace, `${JSON.stringify(
       {
         version: 1,
         config: { stopReviewGate: false },
@@ -1663,9 +1675,7 @@ test("cancel without a job id ignores active jobs from other Claude sessions", (
       },
       null,
       2
-    )}\n`,
-    "utf8"
-  );
+    )}\n`);
 
   const env = {
     ...process.env,
@@ -1685,7 +1695,7 @@ test("cancel without a job id ignores active jobs from other Claude sessions", (
   assert.equal(cancel.status, 1);
   assert.match(cancel.stderr, /No active Codex jobs to cancel for this session\./);
 
-  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+  const state = loadState(workspace);
   assert.equal(state.jobs[0].status, "running");
 });
 
@@ -1697,9 +1707,7 @@ test("cancel with a job id can still target an active job from another Claude se
 
   const logFile = path.join(jobsDir, "task-other.log");
   fs.writeFileSync(logFile, "", "utf8");
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
+  seedStateFromJson(workspace, `${JSON.stringify(
       {
         version: 1,
         config: { stopReviewGate: false },
@@ -1718,9 +1726,7 @@ test("cancel with a job id can still target an active job from another Claude se
       },
       null,
       2
-    )}\n`,
-    "utf8"
-  );
+    )}\n`);
 
   const env = {
     ...process.env,
@@ -1733,8 +1739,9 @@ test("cancel with a job id can still target an active job from another Claude se
   assert.equal(cancel.status, 0, cancel.stderr);
   assert.equal(JSON.parse(cancel.stdout).jobId, "task-other");
 
-  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
-  assert.equal(state.jobs[0].status, "cancelled");
+  const state = loadState(workspace);
+  assert.equal(state.jobs[0].status, "running");
+  assert.ok(state.jobs[0].cancelRequestedAt);
 });
 
 test("cancel sends turn interrupt to the shared app-server before killing a brokered task", async () => {
@@ -1760,7 +1767,7 @@ test("cancel sends turn interrupt to the shared app-server before killing a brok
 
   const stateDir = resolveStateDir(repo);
   const runningJob = await waitFor(() => {
-    const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+    const state = loadState(repo);
     const job = state.jobs.find((candidate) => candidate.id === jobId);
     if (job?.status === "running" && job.threadId && job.turnId) {
       return job;
@@ -1775,7 +1782,7 @@ test("cancel sends turn interrupt to the shared app-server before killing a brok
 
   assert.equal(cancelResult.status, 0, cancelResult.stderr);
   const cancelPayload = JSON.parse(cancelResult.stdout);
-  assert.equal(cancelPayload.status, "cancelled");
+  assert.ok(["running", "cancelled", "interrupted"].includes(cancelPayload.status));
   assert.equal(cancelPayload.turnInterruptAttempted, true);
   assert.equal(cancelPayload.turnInterrupted, true);
 
@@ -1789,6 +1796,11 @@ test("cancel sends turn interrupt to the shared app-server before killing a brok
     threadId: runningJob.threadId,
     turnId: runningJob.turnId
   });
+  const settledJob = await waitFor(() => {
+    const job = loadState(repo).jobs.find((candidate) => candidate.id === jobId);
+    return job && ["cancelled", "interrupted", "unknown"].includes(job.status) ? job : null;
+  }, { timeoutMs: 15000 });
+  assert.notEqual(settledJob.status, "running");
 
   const cleanup = run("node", [SESSION_HOOK, "SessionEnd"], {
     cwd: repo,
@@ -1801,7 +1813,77 @@ test("cancel sends turn interrupt to the shared app-server before killing a brok
   assert.equal(cleanup.status, 0, cleanup.stderr);
 });
 
-test("session end fully cleans up jobs for the ending session", async (t) => {
+test("steer targets only the exact active broker turn and admitted workspace", async () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir, "interruptible-slow-task");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const env = buildEnv(binDir);
+  const session = await ensureBrokerSession(repo, { env, idleTimeoutMs: 2000, timeoutMs: 10000 });
+  assert.ok(session?.epoch, JSON.stringify(getBrokerSession(repo)));
+  let client;
+  try {
+    client = await CodexAppServerClient.connect(repo, {
+      brokerEndpoint: session.endpoint,
+      expectedBrokerEpoch: session.epoch
+    });
+    const thread = await client.request("thread/start", {
+      cwd: repo,
+      sandbox: "workspace-write",
+      approvalPolicy: "never",
+      ephemeral: false
+    });
+    const threadId = thread.thread.id;
+    const started = await client.request("turn/start", {
+      threadId,
+      input: [{ type: "text", text: "investigate the worker", text_elements: [] }]
+    });
+    const turnId = started.turn.id;
+
+    await assert.rejects(
+      steerAppServerTurn(repo, { threadId, turnId, prompt: "continue", expectedWorkspace: binDir }),
+      /does not match the active workspace/
+    );
+    await assert.rejects(
+      steerAppServerTurn(repo, { threadId, turnId: "stale-turn", prompt: "continue", expectedWorkspace: repo }),
+      /busy/
+    );
+    const result = await steerAppServerTurn(repo, {
+      threadId,
+      turnId,
+      prompt: "continue after checking the boundary",
+      expectedWorkspace: repo
+    });
+    assert.equal(result.steered, true);
+    await waitFor(() => {
+      const state = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+      return state.lastSteer ?? null;
+    });
+    const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+    assert.equal(fakeState.lastSteer.threadId, threadId);
+    assert.equal(fakeState.lastSteer.expectedTurnId, turnId);
+    assert.equal(fakeState.lastSteer.input[0].text, "continue after checking the boundary");
+
+    const interrupt = await client.request("turn/interrupt", { threadId, turnId });
+    assert.deepEqual(interrupt, {});
+    const interruptedFakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+    assert.deepEqual(interruptedFakeState.lastInterrupt, { threadId, turnId });
+  } finally {
+    await client?.close().catch(() => {});
+    if (session?.epoch) {
+      await sendBrokerShutdown(session.endpoint, session.epoch).catch(() => {});
+      await waitFor(async () => !(await waitForBrokerEndpoint(session.endpoint, 100)), { timeoutMs: 2000 });
+      teardownBrokerSession(session);
+    }
+  }
+});
+
+test("session end detaches jobs while retaining their state and artifacts", async (t) => {
   const repo = makeTempDir();
   initGitRepo(repo);
   fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
@@ -1844,9 +1926,7 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
     }
   });
 
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
+  seedStateFromJson(repo, `${JSON.stringify(
       {
         version: 1,
         config: { stopReviewGate: false },
@@ -1865,6 +1945,8 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
             status: "running",
             title: "Codex Review",
             sessionId: "sess-current",
+            ownerSessionId: "sess-current",
+            ownerSessionGeneration: 1,
             pid: sleeper.pid,
             logFile: runningLog,
             createdAt: "2026-03-18T15:32:00.000Z",
@@ -1883,9 +1965,7 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
       },
       null,
       2
-    )}\n`,
-    "utf8"
-  );
+    )}\n`);
 
   const result = run("node", [SESSION_HOOK, "SessionEnd"], {
     cwd: repo,
@@ -1905,22 +1985,23 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
   assert.equal(fs.existsSync(otherJobFile), true);
   assert.deepEqual(
     fs.readdirSync(path.dirname(otherJobFile)).sort(),
-    [path.basename(otherJobFile), path.basename(otherSessionLog)].sort()
+    [
+      path.basename(completedLog),
+      path.basename(runningLog),
+      path.basename(otherSessionLog),
+      path.basename(completedJobFile),
+      path.basename(runningJobFile),
+      path.basename(otherJobFile)
+    ].sort()
   );
 
-  await waitFor(() => {
-    try {
-      process.kill(sleeper.pid, 0);
-      return false;
-    } catch (error) {
-      return error?.code === "ESRCH";
-    }
-  });
-
-  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
-  assert.deepEqual(state.jobs.map((job) => job.id), ["review-other"]);
-  const otherJob = state.jobs[0];
-  assert.equal(otherJob.logFile, otherSessionLog);
+  const state = loadState(repo);
+  assert.deepEqual(state.jobs.map((job) => job.id).sort(), ["review-completed", "review-other", "review-running"]);
+  const detachedJob = state.jobs.find((job) => job.id === "review-running");
+  assert.equal(detachedJob.status, "running");
+  assert.equal(detachedJob.sessionDetached, true);
+  assert.equal(fs.existsSync(runningJobFile), true);
+  assert.doesNotThrow(() => process.kill(sleeper.pid, 0));
 });
 
 test("stop hook runs a stop-time review task and blocks on findings when the review gate is enabled", () => {
@@ -1993,9 +2074,7 @@ test("stop hook logs running tasks to stderr without blocking when the review ga
   const runningLog = path.join(jobsDir, "task-running.log");
   fs.writeFileSync(runningLog, "running\n", "utf8");
 
-  fs.writeFileSync(
-    path.join(stateDir, "state.json"),
-    `${JSON.stringify(
+  seedStateFromJson(repo, `${JSON.stringify(
       {
         version: 1,
         config: {
@@ -2016,9 +2095,7 @@ test("stop hook logs running tasks to stderr without blocking when the review ga
       },
       null,
       2
-    )}\n`,
-    "utf8"
-  );
+    )}\n`);
 
   const blocked = run("node", [STOP_HOOK], {
     cwd: repo,
@@ -2238,8 +2315,9 @@ test("status reports shared session runtime when a lazy broker is active", () =>
 test("setup and status honor --cwd when reading shared session runtime", () => {
   const targetWorkspace = makeTempDir();
   const invocationWorkspace = makeTempDir();
+  process.env.CLAUDE_PLUGIN_DATA = path.join(targetWorkspace, "claude-plugin-data");
 
-  saveBrokerSession(targetWorkspace, {
+  seedBrokerSession(targetWorkspace, {
     endpoint: "unix:/tmp/fake-broker.sock"
   });
 

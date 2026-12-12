@@ -26,7 +26,7 @@ jobs:
         run: npm ci
 
       - name: Install Codex CLI
-        run: npm install -g @openai/codex
+        run: npm install -g @openai/codex@0.175.0
 
       - name: Run test suite
         run: npm test

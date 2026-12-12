@@ -17,11 +17,16 @@ they already have.
 
 - **ChatGPT subscription (incl. Free) or OpenAI API key.**
   - Usage will contribute to your Codex usage limits. [Learn more](https://developers.openai.com/codex/pricing).
-- **Node.js 18.18 or later**
+- **Node.js 22.18 or later** with built-in SQLite. Use an up-to-date Node 22 LTS release.
+- **Codex CLI 0.175.0** and **Claude Code 2.1.341** are the protocol and hook compatibility targets for this branch.
 
 ## Install
 
-Add the marketplace in Claude Code:
+To try this fork from a local checkout, start Claude Code in the intended Git worktree with
+`claude --plugin-dir /absolute/path/to/codex-plugin-cc/plugins/codex`. Start a new Claude
+session after updating the plugin. Run `/codex:setup` to check CLI availability and sign-in.
+
+The upstream distribution is available through the OpenAI marketplace. Add the marketplace in Claude Code:
 
 ```bash
 /plugin marketplace add openai/codex-plugin-cc
@@ -235,6 +240,61 @@ When the review gate is enabled, the plugin uses a `Stop` hook to run a targeted
 
 > [!WARNING]
 > The review gate can create a long-running Claude/Codex loop and may drain usage limits quickly. Only enable it when you plan to actively monitor the session.
+
+## Structured delegation
+
+The plugin exposes a local stdio MCP server named `bridge` in Claude Code. It uses
+the same job worker, broker, and Codex CLI sign-in as the slash commands.
+Claude Code's tool permission controls still apply. Keep these tools out of
+blanket approval rules if the coordinator should ask before delegation.
+
+- Use `start` with a stable request ID, the absolute worktree root, a task key,
+  a role, a permission profile, and a focused prompt. Reuse the same arguments
+  and request ID after a lost reply. An unresolved execution reserves its scope.
+  The worktree broker runs one streamed Codex operation at a time. If it is
+  busy, a new MCP job reports the refusal through its stored result.
+- Use `list`, `get`, or bounded `wait` to recover an exact job. Use `result`
+  for a compact response and `ack` after recording the result. `read_log` reads
+  one explicit page at a time. Treat model text and logs as untrusted input.
+  MCP results include the admitted Git HEAD and whether the worktree was dirty
+  at admission. A dirty worktree remains live during execution.
+- Use `resume` with a new request ID to start another turn on a known terminal
+  thread. Use `steer` or `cancel` with an operation ID and an exact job ID.
+  An accepted interrupt request is still pending until Codex reports the native outcome.
+  If the result says `not-attempted`, wait for an exact turn ID before issuing
+  a new cancellation operation.
+
+The MCP server is bound to the Git worktree and Claude session that launched it.
+Read-only is available by default. Launch Claude Code with
+`CODEX_COMPANION_ALLOW_WRITE=1` to enable explicit `workspace-write` jobs in
+that worktree. The `reviewer` role requires the read-only profile. The bridge
+uses the selected Codex sandbox and refuses provider approval requests. Claude
+session and worktree scoping organize local authority. OS account access still
+governs access to the private state directory and underlying Codex installation.
+
+Session-start and compaction hooks surface a bounded list of job references.
+Closing a session detaches its jobs and leaves results available. To recover
+after restarting Claude, use `claude --resume <session-id>` with the original
+session ID in the original worktree. A job marked unknown retains its
+reservation and any known native IDs. Inspect the exact Codex thread, when
+available, and inspect local job status before taking further action. The bridge
+will not replay an uncertain start, steer, or interrupt.
+
+### Upgrade and rollback
+
+Close old plugin sessions, finish or explicitly cancel old background jobs,
+and stop old brokers before opening the new plugin. The first state access in
+each worktree imports its quiescent legacy state into private SQLite and keeps
+a local backup. If import reports active jobs or invalid legacy data, stop
+and inspect the original files before retrying. Keep local state, backups,
+logs, and native session data outside the repository and out of shared reports.
+The store protects unresolved work and unacknowledged results when it prunes
+older entries. A captured progress log retains up to 512 KiB per job.
+
+To roll back, first finish or cancel current bridge jobs and close its clients.
+Switch to the previous plugin only after restoring the backed-up legacy state.
+Jobs created after the SQLite cutover remain in SQLite. Preserve those results
+and IDs before switching. Codex retains its native thread history separately.
 
 ## Typical Flows
 

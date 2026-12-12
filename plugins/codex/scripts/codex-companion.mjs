@@ -24,15 +24,18 @@ import {
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
-import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
+import { binaryAvailable, runCommandChecked } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
+  admitJob,
   generateJobId,
+  getJob,
+  requestJobCancel,
+  completeJobOperation,
   getConfig,
   listJobs,
   setConfig,
-  upsertJob,
-  writeJobFile
+  upsertJob
 } from "./lib/state.mjs";
 import {
   buildSingleJobSnapshot,
@@ -292,7 +295,7 @@ function isActiveJobStatus(status) {
 }
 
 function getCurrentClaudeSessionId() {
-  return process.env[SESSION_ID_ENV] ?? null;
+  return process.env.CLAUDE_CODE_SESSION_ID ?? process.env[SESSION_ID_ENV] ?? null;
 }
 
 function filterJobsForCurrentClaudeSession(jobs) {
@@ -309,8 +312,8 @@ function findLatestResumableTaskJob(jobs) {
       (job) =>
         job.jobClass === "task" &&
         job.threadId &&
-        job.status !== "queued" &&
-        job.status !== "running"
+        !job.requestId &&
+        ["completed", "failed", "cancelled", "interrupted"].includes(job.status)
     ) ?? null
   );
 }
@@ -467,7 +470,7 @@ async function executeTaskRun(request) {
     resumeLast: request.resumeLast
   });
 
-  let resumeThreadId = null;
+  let resumeThreadId = request.resumeThreadId ?? null;
   if (request.resumeLast) {
     const latestThread = await resolveLatestTrackedTaskThread(workspaceRoot, {
       excludeJobId: request.jobId
@@ -482,6 +485,16 @@ async function executeTaskRun(request) {
     throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
   }
 
+  if (request.delegated) {
+    if (request.cwd !== workspaceRoot) {
+      throw new Error("The admitted worktree has changed.");
+    }
+    const head = runCommandChecked("git", ["rev-parse", "--verify", "HEAD"], { cwd: workspaceRoot, shell: false }).stdout.trim();
+    if (head !== request.sourceCut?.head) {
+      throw new Error("The admitted Git HEAD has changed. Inspect the worktree and submit a new request if needed.");
+    }
+  }
+
   const result = await runAppServerTurn(workspaceRoot, {
     resumeThreadId,
     prompt: request.prompt,
@@ -491,6 +504,16 @@ async function executeTaskRun(request) {
     sandbox: request.write ? "workspace-write" : "read-only",
     onProgress: request.onProgress,
     persistThread: true,
+    durable: true,
+    requireBroker: Boolean(request.delegated),
+    expectedWorkspace: workspaceRoot,
+    beforeTurnStart: request.jobId ? () => {
+      if (getJob(workspaceRoot, request.jobId)?.cancelRequestedAt) {
+        const error = new Error("Cancelled before native turn start.");
+        error.executionCancelled = true;
+        throw error;
+      }
+    } : undefined,
     threadName: resumeThreadId ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });
 
@@ -511,6 +534,9 @@ async function executeTaskRun(request) {
   const payload = {
     status: result.status,
     threadId: result.threadId,
+    turnId: result.turnId,
+    terminalStatus: result.turn?.status ?? null,
+    usage: result.usage ?? null,
     rawOutput,
     touchedFiles: result.touchedFiles,
     reasoningSummary: result.reasoningSummary
@@ -518,11 +544,12 @@ async function executeTaskRun(request) {
 
   return {
     exitStatus: result.status,
+    terminalStatus: result.turn?.status ?? null,
     threadId: result.threadId,
     turnId: result.turnId,
     payload,
     rendered,
-    summary: firstMeaningfulLine(rawOutput, firstMeaningfulLine(failureMessage, `${taskMetadata.title} finished.`)),
+    summary: request.delegated ? taskMetadata.title : firstMeaningfulLine(rawOutput, firstMeaningfulLine(failureMessage, `${taskMetadata.title} finished.`)),
     jobTitle: taskMetadata.title,
     jobClass: "task",
     write: Boolean(request.write)
@@ -660,6 +687,7 @@ async function runForegroundCommand(job, runner, options = {}) {
     logFile: options.logFile,
     stderr: !options.json
   });
+  upsertJob(job.workspaceRoot, { ...job, logFile, status: "queued", phase: "queued" });
   const execution = await runTrackedJob(job, () => runner(progress), { logFile });
   outputResult(options.json ? execution.payload : execution.rendered, options.json);
   if (execution.exitStatus !== 0) {
@@ -668,34 +696,29 @@ async function runForegroundCommand(job, runner, options = {}) {
   return execution;
 }
 
-function spawnDetachedTaskWorker(cwd, jobId) {
+function launchAdmittedTask(job) {
+  // Admission is durable before spawning. A lost spawn reply never causes a replay.
+  const cwd = job.workspaceRoot;
   const scriptPath = path.join(ROOT_DIR, "scripts", "codex-companion.mjs");
-  const child = spawn(process.execPath, [scriptPath, "task-worker", "--cwd", cwd, "--job-id", jobId], {
+  const child = spawn(process.execPath, [scriptPath, "task-worker", "--cwd", cwd, "--job-id", job.id], {
     cwd,
     env: process.env,
     detached: true,
     stdio: "ignore",
     windowsHide: true
   });
+  child.on("error", () => {
+    process.stderr.write("The Codex job worker could not be launched. Inspect the existing job ID.\n");
+  });
   child.unref();
-  return child;
 }
 
-function enqueueBackgroundTask(cwd, job, request) {
+function enqueueBackgroundTask(job, request) {
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
-
-  const child = spawnDetachedTaskWorker(cwd, job.id);
-  const queuedRecord = {
-    ...job,
-    status: "queued",
-    phase: "queued",
-    pid: child.pid ?? null,
-    logFile,
-    request
-  };
-  writeJobFile(job.workspaceRoot, job.id, queuedRecord);
+  const queuedRecord = { ...job, status: "queued", phase: "queued", logFile, request };
   upsertJob(job.workspaceRoot, queuedRecord);
+  launchAdmittedTask(queuedRecord);
 
   return {
     payload: {
@@ -707,6 +730,40 @@ function enqueueBackgroundTask(cwd, job, request) {
     },
     logFile
   };
+}
+
+export function enqueueDelegatedTask(input) {
+  const write = input.permissionProfile === "workspace-write";
+  const title = input.resumeThreadId ? "Codex Delegated Resume" : "Codex Delegation";
+  const job = {
+    ...buildTaskJob(input.worktreeRoot, { title, summary: title }, write),
+    sessionId: input.ownerSessionId,
+    sourceCut: input.sourceCut,
+    resumeFromJobId: input.resumeFromJobId ?? null,
+    permissionProfile: input.permissionProfile
+  };
+  const request = {
+    cwd: input.worktreeRoot,
+    prompt: input.prompt,
+    write,
+    resumeThreadId: input.resumeThreadId ?? null,
+    delegated: true
+  };
+  const admission = admitJob(input.worktreeRoot, {
+    requestId: input.requestId,
+    repositoryRoot: input.repositoryRoot,
+    worktreeRoot: input.worktreeRoot,
+    taskKey: input.taskKey,
+    role: input.role,
+    ownerSessionId: input.ownerSessionId,
+    ownerSessionGeneration: input.ownerSessionGeneration,
+    job,
+    request
+  });
+  if (admission.created) {
+    launchAdmittedTask(admission.job);
+  }
+  return admission;
 }
 
 async function handleReviewCommand(argv, config) {
@@ -799,7 +856,7 @@ async function handleTask(argv) {
       resumeLast,
       jobId: job.id
     });
-    const { payload } = enqueueBackgroundTask(cwd, job, request);
+    const { payload } = enqueueBackgroundTask(job, request);
     outputCommandResult(payload, renderQueuedTaskLaunch(payload), options.json);
     return;
   }
@@ -874,6 +931,8 @@ async function handleTaskWorker(argv) {
     () =>
       executeTaskRun({
         ...request,
+        jobId: storedJob.id,
+        sourceCut: storedJob.sourceCut,
         onProgress: progress
       }),
     { logFile }
@@ -960,6 +1019,22 @@ function handleTaskResumeCandidate(argv) {
   outputCommandResult(payload, rendered, options.json);
 }
 
+export async function cancelExactJob(workspaceRoot, jobId, operationId) {
+  const intent = requestJobCancel(workspaceRoot, jobId, operationId);
+  if (!intent.started || intent.queued) {
+    return { job: intent.job, interrupt: null, operationOutcome: intent.operation?.outcome ?? null };
+  }
+
+  const { threadId, turnId } = intent.job;
+  const interrupt = await interruptAppServerTurn(workspaceRoot, {
+    threadId, turnId, durable: intent.job.durable,
+    expectedWorkspace: intent.job.durable ? workspaceRoot : null
+  });
+  const operationOutcome = interrupt.interrupted ? "accepted" : interrupt.attempted ? "unknown" : "not-attempted";
+  completeJobOperation(workspaceRoot, jobId, operationId, operationOutcome);
+  return { job: getJob(workspaceRoot, jobId), interrupt, operationOutcome };
+}
+
 async function handleCancel(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
@@ -969,56 +1044,18 @@ async function handleCancel(argv) {
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
   const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { env: process.env });
-  const existing = readStoredJob(workspaceRoot, job.id) ?? {};
-  const threadId = existing.threadId ?? job.threadId ?? null;
-  const turnId = existing.turnId ?? job.turnId ?? null;
-
-  const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
-  if (interrupt.attempted) {
-    appendLogLine(
-      job.logFile,
-      interrupt.interrupted
-        ? `Requested Codex turn interrupt for ${turnId} on ${threadId}.`
-        : `Codex turn interrupt failed${interrupt.detail ? `: ${interrupt.detail}` : "."}`
-    );
-  }
-
-  terminateProcessTree(job.pid ?? Number.NaN);
-  appendLogLine(job.logFile, "Cancelled by user.");
-
-  const completedAt = nowIso();
-  const nextJob = {
-    ...job,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    completedAt,
-    errorMessage: "Cancelled by user."
-  };
-
-  writeJobFile(workspaceRoot, job.id, {
-    ...existing,
-    ...nextJob,
-    cancelledAt: completedAt
-  });
-  upsertJob(workspaceRoot, {
-    id: job.id,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    errorMessage: "Cancelled by user.",
-    completedAt
-  });
-
+  const result = await cancelExactJob(workspaceRoot, job.id, `${job.id}:manual-cancel`);
   const payload = {
     jobId: job.id,
-    status: "cancelled",
+    status: result.job.status,
     title: job.title,
-    turnInterruptAttempted: interrupt.attempted,
-    turnInterrupted: interrupt.interrupted
+    turnInterruptAttempted: result.interrupt?.attempted ?? false,
+    turnInterrupted: result.interrupt?.interrupted ?? false
   };
-
-  outputCommandResult(payload, renderCancelReport(nextJob), options.json);
+  const rendered = result.job.status === "cancelled"
+    ? renderCancelReport(result.job)
+    : `Cancel requested for ${job.id}. Check /codex:status ${job.id} for the native outcome.\n`;
+  outputCommandResult(payload, rendered, options.json);
 }
 
 async function main() {
@@ -1066,8 +1103,9 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`${message}\n`);
-  process.exitCode = 1;
-});
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
+  });
+}
