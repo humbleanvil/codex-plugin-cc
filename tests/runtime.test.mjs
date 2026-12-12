@@ -939,6 +939,75 @@ test("task stays unknown when subagent work ends without a parent terminal event
   assert.match(`${result.stdout}\n${result.stderr}`, /unknown|exited|closed|terminal/i);
 });
 
+test("delegated native start transport loss remains unknown and keeps its exact scope reserved", { timeout: 20_000 }, async () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+  installFakeCodex(binDir, "record-turn-start-and-exit-before-reply");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const env = buildEnv(binDir);
+  delete env.CODEX_COMPANION_APP_SERVER_ENDPOINT;
+  const worktreeRoot = fs.realpathSync(repo);
+  const repositoryRoot = fs.realpathSync(run("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: repo }).stdout.trim());
+  const head = run("git", ["rev-parse", "--verify", "HEAD"], { cwd: repo }).stdout.trim();
+  const request = {
+    worktreeRoot,
+    repositoryRoot,
+    ownerSessionId: "runtime-unknown-session",
+    sourceCut: { head },
+    taskKey: "transport-uncertainty",
+    role: "implementer",
+    permissionProfile: "read-only",
+    requestId: "request-transport-uncertainty",
+    prompt: "Record one native start and lose its transport before the response."
+  };
+  const companionUrl = new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url).href;
+  const enqueue = (input) => {
+    const script = `import { enqueueDelegatedTask } from ${JSON.stringify(companionUrl)}; const result = enqueueDelegatedTask(${JSON.stringify(input)}); console.log(JSON.stringify({ created: result.created, activeKey: Boolean(result.activeKey), jobId: result.job?.id ?? null }));`;
+    const launched = run(process.execPath, ["--input-type=module", "-e", script], { cwd: repo, env });
+    assert.equal(launched.status, 0, launched.stderr);
+    return JSON.parse(launched.stdout);
+  };
+
+  const admission = enqueue(request);
+  assert.equal(admission.created, true);
+  assert.ok(admission.jobId);
+  const unknownJob = await waitFor(() => {
+    const job = getJob(repo, admission.jobId);
+    return job?.status === "unknown" ? job : null;
+  }, { timeoutMs: 12000 });
+  assert.equal(unknownJob.ownerOutcome, "unknown");
+  assert.ok(unknownJob.threadId);
+  assert.equal(unknownJob.turnId ?? null, null);
+
+  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.equal(fakeState.appServerStarts, 1);
+  assert.equal(fakeState.turnStartCount, 1);
+  assert.equal(fakeState.lastTurnStart.threadId, unknownJob.threadId);
+
+  const duplicate = enqueue(request);
+  assert.equal(duplicate.created, false);
+  assert.equal(duplicate.activeKey, false);
+  assert.equal(duplicate.jobId, admission.jobId);
+
+  const conflictingScope = enqueue({
+    ...request,
+    requestId: "request-conflicting-transport-uncertainty",
+    prompt: "Start a different operation in the still-reserved scope."
+  });
+  assert.equal(conflictingScope.created, false);
+  assert.equal(conflictingScope.activeKey, true);
+  assert.equal(conflictingScope.jobId, admission.jobId);
+
+  const finalFakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
+  assert.equal(finalFakeState.turnStartCount, 1);
+  await waitFor(() => loadBrokerSession(repo) === null, { timeoutMs: 8000 });
+});
+
 test("task using the shared broker still completes when Codex spawns subagents", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();

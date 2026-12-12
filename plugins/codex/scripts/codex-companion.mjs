@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -1044,12 +1045,13 @@ async function handleCancel(argv) {
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
   const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { env: process.env });
-  const result = await cancelExactJob(workspaceRoot, job.id, `${job.id}:manual-cancel`);
+  const result = await cancelExactJob(workspaceRoot, job.id, randomUUID());
   const payload = {
     jobId: job.id,
     status: result.job.status,
     title: job.title,
     turnInterruptAttempted: result.interrupt?.attempted ?? false,
+    interruptOutcome: result.operationOutcome,
     turnInterrupted: result.interrupt?.interrupted ?? false
   };
   const rendered = result.job.status === "cancelled"

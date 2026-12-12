@@ -144,10 +144,21 @@ function readLegacyState(stateDir) {
       } catch (error) {
         throw new Error(`Legacy job record is corrupt at ${file}; refusing migration.`, { cause: error });
       }
+      const idFromFile = name.slice(0, -".json".length);
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(idFromFile) || !value || typeof value !== "object" || Array.isArray(value) || value.id !== idFromFile) {
+        throw new Error(`Legacy job record identity is inconsistent at ${file}; refusing migration.`);
+      }
       jobFiles.push({ file, value });
     }
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
+  }
+  const indexedIds = new Set();
+  for (const job of parsed.jobs) {
+    if (!job || typeof job !== "object" || Array.isArray(job) || typeof job.id !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(job.id) || indexedIds.has(job.id)) {
+      throw new Error(`Legacy job index has an invalid or duplicate job id in ${legacyStateFile}; refusing migration.`);
+    }
+    indexedIds.add(job.id);
   }
   if (parsed.jobs.some((job) => job.status === "queued" || job.status === "running") || jobFiles.some(({ value }) => value?.status === "queued" || value?.status === "running")) {
     throw new Error(`Legacy state has queued or running jobs in ${sourceDir}; stop them and retry migration.`);
@@ -263,6 +274,10 @@ function createSchema(db) {
       created_at TEXT NOT NULL,
       completed_at TEXT
     );
+    CREATE TABLE IF NOT EXISTS log_cleanup_intents (
+      job_id TEXT PRIMARY KEY,
+      path TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS session_owners (
       session_id TEXT PRIMARY KEY,
       generation INTEGER NOT NULL,
@@ -342,18 +357,20 @@ function importLegacyState(db, legacy) {
   for (const [key, value] of Object.entries(config)) {
     putConfig.run(key, JSON.stringify(value));
   }
-  const jobFileById = new Map((legacy.jobFiles ?? []).map(({ value }) => [value?.id, value]));
+  const jobFileById = new Map((legacy.jobFiles ?? []).map(({ value }) => [value.id, value]));
   const insertJob = db.prepare(`
     INSERT OR IGNORE INTO jobs(id, created_at, updated_at, status, payload_json, durable, owner_session_id, owner_session_generation)
     VALUES (?, ?, ?, ?, ?, 0, ?, ?)
   `);
-  for (const indexRecord of legacy.parsed?.jobs ?? []) {
-    const job = jobFileById.get(indexRecord.id) ?? indexRecord;
-    if (typeof job?.id !== "string") continue;
-    const createdAt = job.createdAt ?? indexRecord.createdAt ?? nowIso();
-    const updatedAt = job.updatedAt ?? indexRecord.updatedAt ?? createdAt;
+  const indexById = new Map((legacy.parsed?.jobs ?? []).map((job) => [job.id, job]));
+  const ids = new Set([...indexById.keys(), ...jobFileById.keys()]);
+  for (const id of ids) {
+    const indexRecord = indexById.get(id) ?? {};
+    const job = { ...indexRecord, ...(jobFileById.get(id) ?? {}) };
+    const createdAt = job.createdAt ?? nowIso();
+    const updatedAt = job.updatedAt ?? createdAt;
     const logFile = legacy.logFilesByJobId?.get(job.id) ?? job.logFile ?? null;
-    insertJob.run(job.id, createdAt, updatedAt, job.status ?? indexRecord.status ?? "unknown", JSON.stringify({ ...job, ...(logFile ? { logFile } : {}), createdAt, updatedAt }), job.ownerSessionId ?? job.sessionId ?? null, Number(job.ownerSessionGeneration ?? 0));
+    insertJob.run(job.id, createdAt, updatedAt, job.status ?? "unknown", JSON.stringify({ ...job, ...(logFile ? { logFile } : {}), createdAt, updatedAt }), job.ownerSessionId ?? job.sessionId ?? null, Number(job.ownerSessionGeneration ?? 0));
   }
   if (legacy.broker) {
     const timestamp = nowIso();
@@ -512,6 +529,8 @@ function openStoreDir(stateDir) {
     const committedVersion = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
     if (committedVersion !== 1) throw new Error(`State database has no supported committed schema version (${committedVersion}).`);
     if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal") throw new Error("State database is not in WAL mode; refusing to continue.");
+    db.exec("CREATE TABLE IF NOT EXISTS log_cleanup_intents (job_id TEXT PRIMARY KEY, path TEXT NOT NULL)");
+    drainLogCleanupIntents(db, stateDir);
     return db;
   } catch (error) {
     db?.close();
@@ -695,7 +714,39 @@ function loadConfig(db) {
   return config;
 }
 
-function pruneJobRows(db) {
+function safePrivateJobLog(stateDir, jobId, candidate) {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(String(jobId))) return null;
+  const jobsDir = path.join(stateDir, JOBS_DIR_NAME);
+  const expected = path.resolve(jobsDir, `${jobId}.log`);
+  if (typeof candidate !== "string" || path.resolve(candidate) !== expected) return null;
+  try {
+    const dirStat = fs.lstatSync(jobsDir);
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw new Error(`Job log directory is not a regular directory: ${jobsDir}`);
+  } catch (error) {
+    if (error?.code === "ENOENT") return expected;
+    throw error;
+  }
+  try {
+    const stat = fs.lstatSync(expected);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error(`Job log is not a private regular file: ${expected}`);
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  return expected;
+}
+
+function drainLogCleanupIntents(db, stateDir) {
+  const intents = db.prepare("SELECT job_id, path FROM log_cleanup_intents ORDER BY job_id").all();
+  for (const { job_id: jobId, path: candidate } of intents) {
+    const safePath = safePrivateJobLog(stateDir, jobId, candidate);
+    if (!safePath) throw new Error(`Refusing unsafe job log cleanup intent for ${jobId}.`);
+    try { fs.unlinkSync(safePath); }
+    catch (error) { if (error?.code !== "ENOENT") throw error; }
+    db.prepare("DELETE FROM log_cleanup_intents WHERE job_id=? AND path=?").run(jobId, candidate);
+  }
+}
+
+function pruneJobRows(db, stateDir) {
   const protectedCount = Number(db.prepare(`
     SELECT COUNT(*) AS count FROM jobs
     WHERE status IN ('queued', 'running', 'unknown')
@@ -708,7 +759,13 @@ function pruneJobRows(db) {
       AND (durable = 0 OR acknowledged_at IS NOT NULL)
     ORDER BY updated_at DESC
   `).all();
+  const addIntent = db.prepare("INSERT OR IGNORE INTO log_cleanup_intents(job_id,path) VALUES (?,?)");
   for (const { id } of eligible.slice(keepTerminal)) {
+    const row = db.prepare("SELECT payload_json FROM jobs WHERE id=?").get(id);
+    let payload;
+    try { payload = JSON.parse(String(row?.payload_json ?? "{}")); } catch { payload = {}; }
+    const logPath = typeof payload.logFile === "string" ? safePrivateJobLog(stateDir, id, payload.logFile) : null;
+    if (logPath) addIntent.run(id, logPath);
     db.prepare("DELETE FROM jobs WHERE id = ?").run(id);
   }
 }
@@ -760,11 +817,13 @@ function upsertJobInTransaction(db, jobPatch) {
 
 export function upsertJob(cwd, jobPatch) {
   const db = openStore(cwd);
+  const stateDir = resolveStateDir(cwd);
   try {
     db.exec("BEGIN IMMEDIATE");
     const next = upsertJobInTransaction(db, jobPatch);
-    pruneJobRows(db);
+    pruneJobRows(db, stateDir);
     db.exec("COMMIT");
+    drainLogCleanupIntents(db, stateDir);
     return { ...defaultState(), config: loadConfig(db), jobs: db.prepare("SELECT * FROM jobs ORDER BY updated_at DESC").all().map(parseJobRow), job: next };
   } catch (error) {
     try { db.exec("ROLLBACK"); } catch {}
@@ -834,6 +893,7 @@ export function admitJob(cwd, admission) {
   const ownerSessionGeneration = admission.ownerSessionGeneration ?? job.ownerSessionGeneration ?? 0;
   const fingerprint = createHash("sha256").update(canonicalJson({ repositoryRoot, worktreeRoot, taskKey, role, ownerSessionId, request })).digest("hex");
   const db = openStore(cwd);
+  const stateDir = resolveStateDir(cwd);
   try {
     db.exec("BEGIN IMMEDIATE");
     if (admission.ownerSessionId && admission.ownerSessionGeneration != null) {
@@ -894,8 +954,9 @@ export function admitJob(cwd, admission) {
     };
     upsertJobInTransaction(db, record);
     db.prepare("INSERT INTO requests(request_id, job_id, fingerprint, created_at) VALUES (?, ?, ?, ?)").run(requestId, job.id, fingerprint, timestamp);
-    pruneJobRows(db);
+    pruneJobRows(db, stateDir);
     db.exec("COMMIT");
+    drainLogCleanupIntents(db, stateDir);
     return { created: true, duplicate: false, job: getJobRow(db, job.id) };
   } catch (error) {
     try { db.exec("ROLLBACK"); } catch {}
@@ -1007,6 +1068,7 @@ export function markOwnerDetached(cwd, jobId, { ownerId, ownerGeneration, outcom
 /** @param {string} cwd @param {string} jobId @param {{requestId?: string}} options */
 export function acknowledgeJob(cwd, jobId, { requestId } = {}) {
   const db = openStore(cwd);
+  const stateDir = resolveStateDir(cwd);
   try {
     db.exec("BEGIN IMMEDIATE");
     const row = db.prepare("SELECT * FROM jobs WHERE id = ?").get(jobId);
@@ -1020,8 +1082,9 @@ export function acknowledgeJob(cwd, jobId, { requestId } = {}) {
     const timestamp = nowIso();
     db.prepare("UPDATE jobs SET acknowledged_at=COALESCE(acknowledged_at,?),updated_at=? WHERE id=?").run(timestamp, timestamp, jobId);
     const job = getJobRow(db, jobId);
-    pruneJobRows(db);
+    pruneJobRows(db, stateDir);
     db.exec("COMMIT");
+    drainLogCleanupIntents(db, stateDir);
     return { acknowledged: true, job };
   } catch (error) {
     try { db.exec("ROLLBACK"); } catch {}
@@ -1109,7 +1172,7 @@ export function requestJobCancel(cwd, jobId, operationId) {
     }
     if (row.cancel_operation_id && row.cancel_operation_id !== operationId) {
       const previous = getOperation(db, String(row.cancel_operation_id));
-      const retryAfterNotAttempted = previous?.outcome?.status === "not-attempted" &&
+      const retryAfterNotAttempted = operationOutcomeStatus(previous?.outcome) === "not-attempted" &&
         typeof JSON.parse(String(row.payload_json)).threadId === "string" && typeof JSON.parse(String(row.payload_json)).turnId === "string";
       if (!retryAfterNotAttempted) {
         db.exec("COMMIT");
@@ -1123,7 +1186,7 @@ export function requestJobCancel(cwd, jobId, operationId) {
       const payload = JSON.parse(String(row.payload_json));
       Object.assign(payload, { status: "cancelled", phase: "cancelled", errorMessage: "Cancelled before the worker claimed the job.", completedAt: timestamp, cancelOperationId: operationId, cancelRequestedAt: timestamp, updatedAt: timestamp });
       db.prepare("UPDATE jobs SET status='cancelled',updated_at=?,payload_json=?,cancel_operation_id=?,cancel_requested_at=? WHERE id=? AND status='queued'").run(timestamp, JSON.stringify(payload), operationId, timestamp, jobId);
-      db.prepare("UPDATE operations SET status='completed',outcome_json=?,completed_at=? WHERE operation_id=? AND status='pending'").run(JSON.stringify({ status: "cancelled-before-start" }), timestamp, operationId);
+      db.prepare("UPDATE operations SET status='completed',outcome_json=?,completed_at=? WHERE operation_id=? AND status='pending'").run(JSON.stringify("cancelled-before-start"), timestamp, operationId);
     } else if (row.status === "running" || row.status === "unknown") {
       const timestamp = nowIso();
       const payload = JSON.parse(String(row.payload_json));
@@ -1141,9 +1204,14 @@ export function requestJobCancel(cwd, jobId, operationId) {
   }
 }
 
+function operationOutcomeStatus(outcome) {
+  return typeof outcome === "string" ? outcome : (typeof outcome?.status === "string" ? outcome.status : null);
+}
+
 function getOperation(db, operationId) {
   const row = db.prepare("SELECT * FROM operations WHERE operation_id=?").get(operationId);
-  return row ? { id: row.operation_id, jobId: row.job_id, kind: row.kind, fingerprint: row.fingerprint ?? null, status: row.status, outcome: row.outcome_json ? JSON.parse(row.outcome_json) : null, createdAt: row.created_at, completedAt: row.completed_at } : null;
+  const storedOutcome = row?.outcome_json ? JSON.parse(row.outcome_json) : null;
+  return row ? { id: row.operation_id, jobId: row.job_id, kind: row.kind, fingerprint: row.fingerprint ?? null, status: row.status, outcome: operationOutcomeStatus(storedOutcome) ?? storedOutcome, createdAt: row.created_at, completedAt: row.completed_at } : null;
 }
 
 export function beginJobOperation(cwd, jobId, operationId, kind, fingerprint = null) {
@@ -1192,7 +1260,8 @@ export function completeJobOperation(cwd, jobId, operationId, outcome) {
     if (!prior || prior.job_id !== jobId) {
       throw new Error(`No matching operation ${operationId} exists for job ${jobId}.`);
     }
-    const encoded = JSON.stringify(outcome);
+    const canonicalOutcome = operationOutcomeStatus(outcome) ?? outcome;
+    const encoded = JSON.stringify(canonicalOutcome);
     if (prior.status === "completed" && prior.outcome_json !== encoded) {
       throw new Error(`Operation ${operationId} already completed with a different outcome.`);
     }

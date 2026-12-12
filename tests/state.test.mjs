@@ -206,6 +206,39 @@ test("migration rejects active orphan job records and recovers an empty database
   }
 });
 
+test("migration imports terminal orphan records and rejects inconsistent file identities", () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    const stateDir = resolveStateDir(workspace);
+    const jobsDir = path.join(stateDir, "jobs");
+    fs.mkdirSync(jobsDir, { recursive: true });
+    const orphanLog = path.join(jobsDir, "orphan-terminal.log");
+    fs.writeFileSync(orphanLog, "orphan log\n");
+    fs.writeFileSync(path.join(stateDir, "state.json"), JSON.stringify({ config: {}, jobs: [] }));
+    fs.writeFileSync(path.join(jobsDir, "orphan-terminal.json"), JSON.stringify({
+      id: "orphan-terminal", status: "failed", result: "kept from orphan", logFile: orphanLog
+    }));
+    const imported = getJob(workspace, "orphan-terminal");
+    assert.equal(imported.result, "kept from orphan");
+    assert.equal(imported.status, "failed");
+    assert.equal(imported.logFile, orphanLog);
+    assert.equal(fs.existsSync(path.join(stateDir, "state-json-backup", "orphan-terminal.json")), true);
+    assert.equal(fs.existsSync(path.join(jobsDir, "orphan-terminal.json")), false);
+
+    const otherWorkspace = cleanup.workspace();
+    const otherStateDir = resolveStateDir(otherWorkspace);
+    const otherJobsDir = path.join(otherStateDir, "jobs");
+    fs.mkdirSync(otherJobsDir, { recursive: true });
+    fs.writeFileSync(path.join(otherStateDir, "state.json"), JSON.stringify({ config: {}, jobs: [] }));
+    fs.writeFileSync(path.join(otherJobsDir, "named-file.json"), JSON.stringify({ id: "different-id", status: "failed" }));
+    assert.throws(() => listJobs(otherWorkspace), /identity is inconsistent/);
+    assert.equal(fs.existsSync(path.join(otherJobsDir, "named-file.json")), true);
+  } finally {
+    cleanup();
+  }
+});
+
 test("old temporary fallback migrates into the stable private store and preserves logs", () => {
   const cleanup = usePluginData();
   let oldTempStateDir;
@@ -331,6 +364,7 @@ test("queued cancellation races atomically with claims; running cancel remains a
     assert.equal(cancelled.started, true);
     assert.equal(cancelled.queued, true);
     assert.equal(cancelled.job.status, "cancelled");
+    assert.equal(cancelled.operation.outcome, "cancelled-before-start");
     assert.equal(claimJob(workspace, "job-1", "worker").claimed, false);
     assert.equal(requestJobCancel(workspace, "job-1", "cancel-1").started, false);
     assert.equal(requestJobCancel(workspace, "job-1", "cancel-2").started, false);
@@ -396,11 +430,21 @@ test("a cancellation marked not-attempted can be explicitly retried once exact n
     const first = requestJobCancel(workspace, "job-1", "cancel-no-ids");
     assert.equal(first.started, true);
     assert.equal(first.job.status, "running");
-    completeJobOperation(workspace, "job-1", "cancel-no-ids", { status: "not-attempted" });
+    completeJobOperation(workspace, "job-1", "cancel-no-ids", "not-attempted");
+    assert.equal(requestJobCancel(workspace, "job-1", "cancel-no-ids").operation.outcome, "not-attempted");
     updateJob(workspace, "job-1", { threadId: "thread-1", turnId: "turn-1" }, { ownerId: "worker-1", ownerGeneration: claim.ownerGeneration });
     const retry = requestJobCancel(workspace, "job-1", "cancel-with-ids");
     assert.equal(retry.started, true);
     assert.equal(retry.job.cancelOperationId, "cancel-with-ids");
+    completeJobOperation(workspace, "job-1", "cancel-with-ids", "accepted");
+    assert.equal(requestJobCancel(workspace, "job-1", "cancel-third-attempt").started, false);
+
+    admitJob(workspace, admission(workspace, { id: "job-unknown-cancel", requestId: "request-unknown-cancel", taskKey: "task-unknown-cancel" }));
+    const unknownClaim = claimJob(workspace, "job-unknown-cancel", "worker-unknown");
+    requestJobCancel(workspace, "job-unknown-cancel", "cancel-unknown");
+    completeJobOperation(workspace, "job-unknown-cancel", "cancel-unknown", "unknown");
+    updateJob(workspace, "job-unknown-cancel", { threadId: "thread-unknown", turnId: "turn-unknown" }, { ownerId: "worker-unknown", ownerGeneration: unknownClaim.ownerGeneration });
+    assert.equal(requestJobCancel(workspace, "job-unknown-cancel", "cancel-unknown-retry").started, false);
   } finally {
     cleanup();
   }
@@ -454,6 +498,63 @@ test("unacknowledged and unknown work is retained; admission refuses when safe r
     assert.equal(listJobs(workspace).length, 50);
     assert.throws(() => admitJob(workspace, admission(workspace, { id: "job-full", requestId: "request-full", taskKey: "task-full" })), /retention is full/);
     assert.equal(getJob(workspace, "job-0").requestId, "request-0");
+  } finally {
+    cleanup();
+  }
+});
+
+test("retention deletes only validated eligible job logs and preserves protected logs", () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    const jobsDir = resolveJobsDir(workspace);
+    fs.mkdirSync(jobsDir, { recursive: true });
+    for (let index = 0; index < 51; index += 1) {
+      const id = `terminal-${index}`;
+      const logFile = path.join(jobsDir, `${id}.log`);
+      fs.writeFileSync(logFile, `log ${index}\n`, { mode: 0o600 });
+      upsertJob(workspace, {
+        id, status: "completed", updatedAt: new Date(1_700_000_000_000 + index).toISOString(), logFile
+      });
+    }
+    const unknownLog = path.join(jobsDir, "protected-unknown.log");
+    fs.writeFileSync(unknownLog, "unknown\n", { mode: 0o600 });
+    upsertJob(workspace, { id: "protected-unknown", status: "unknown", logFile: unknownLog });
+    const unackedLog = path.join(jobsDir, "protected-unacked.log");
+    fs.writeFileSync(unackedLog, "unacknowledged\n", { mode: 0o600 });
+    admitJob(workspace, admission(workspace, { id: "protected-unacked", requestId: "request-protected-unacked", taskKey: "task-protected-unacked" }));
+    const unackedClaim = claimJob(workspace, "protected-unacked", "worker-protected-unacked");
+    updateJob(workspace, "protected-unacked", { status: "completed", logFile: unackedLog }, { ownerId: "worker-protected-unacked", ownerGeneration: unackedClaim.ownerGeneration });
+    const externalLog = path.join(workspace, "external.log");
+    fs.writeFileSync(externalLog, "outside store\n");
+    upsertJob(workspace, { id: "external-log", status: "completed", updatedAt: "2000-01-01T00:00:00.000Z", logFile: externalLog });
+
+    assert.equal(getJob(workspace, "terminal-0"), null);
+    assert.equal(fs.existsSync(path.join(jobsDir, "terminal-0.log")), false);
+    assert.equal(getJob(workspace, "terminal-1"), null);
+    assert.equal(fs.existsSync(path.join(jobsDir, "terminal-1.log")), false);
+    assert.equal(getJob(workspace, "terminal-50").status, "completed");
+    assert.equal(fs.readFileSync(path.join(jobsDir, "terminal-50.log"), "utf8"), "log 50\n");
+    assert.equal(getJob(workspace, "protected-unknown").status, "unknown");
+    assert.equal(fs.readFileSync(unknownLog, "utf8"), "unknown\n");
+    assert.equal(getJob(workspace, "protected-unacked").status, "completed");
+    assert.equal(fs.readFileSync(unackedLog, "utf8"), "unacknowledged\n");
+    assert.equal(fs.readFileSync(externalLog, "utf8"), "outside store\n");
+
+    const interruptedLog = path.join(jobsDir, "interrupted-cleanup.log");
+    fs.writeFileSync(interruptedLog, "committed intent\n", { mode: 0o600 });
+    upsertJob(workspace, { id: "interrupted-cleanup", status: "completed", logFile: interruptedLog });
+    const db = new DatabaseSync(resolveStateFile(workspace));
+    db.exec("BEGIN IMMEDIATE");
+    db.prepare("INSERT INTO log_cleanup_intents(job_id,path) VALUES (?,?)").run("interrupted-cleanup", interruptedLog);
+    db.prepare("DELETE FROM jobs WHERE id=?").run("interrupted-cleanup");
+    db.exec("COMMIT");
+    db.close();
+    assert.equal(getJob(workspace, "interrupted-cleanup"), null);
+    assert.equal(fs.existsSync(interruptedLog), false);
+    const verify = new DatabaseSync(resolveStateFile(workspace));
+    assert.equal(verify.prepare("SELECT COUNT(*) AS count FROM log_cleanup_intents").get().count, 0);
+    verify.close();
   } finally {
     cleanup();
   }

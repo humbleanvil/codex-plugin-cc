@@ -19,13 +19,22 @@ const readline = require("node:readline");
 
 	function loadState() {
 	  if (!fs.existsSync(STATE_PATH)) {
-	    return { nextThreadId: 1, nextTurnId: 1, appServerStarts: 0, threads: [], capabilities: null, lastInterrupt: null, lastSteer: null };
+	    return { nextThreadId: 1, nextTurnId: 1, turnStartCount: 0, appServerStarts: 0, threads: [], capabilities: null, lastInterrupt: null, lastSteer: null };
 	  }
 	  return JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
 	}
 
 function saveState(state) {
   fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2));
+}
+
+async function waitForFile(filePath, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(filePath)) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("Timed out waiting for fixture release sentinel.");
 }
 
 function requiresExperimental(field, message, state) {
@@ -464,8 +473,15 @@ rl.on("line", (line) => {
 	          effort: message.params.effort ?? null,
 	          prompt
 	        };
+	        state.turnStartCount = (state.turnStartCount ?? 0) + 1;
 	        saveState(state);
-	        send({ id: message.id, result: { turn: buildTurn(turnId) } });
+	        const delayedTurnStartReply = BEHAVIOR === "delayed-interruptible-turn-reply";
+	        if (BEHAVIOR === "record-turn-start-and-exit-before-reply") {
+	          process.exit(1);
+	        }
+	        if (!delayedTurnStartReply) {
+	          send({ id: message.id, result: { turn: buildTurn(turnId) } });
+	        }
 
         const payload = message.params.outputSchema && message.params.outputSchema.properties && message.params.outputSchema.properties.verdict
           ? structuredReviewPayload(prompt)
@@ -600,7 +616,7 @@ rl.on("line", (line) => {
           }
         ];
 
-	        if (BEHAVIOR === "interruptible-slow-task") {
+	        const startInterruptibleTurn = () => {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
 	          const timer = setTimeout(() => {
 	            if (!interruptibleTurns.has(turnId)) {
@@ -615,6 +631,19 @@ rl.on("line", (line) => {
 	            send({ method: "turn/completed", params: { threadId: thread.id, turn: buildTurn(turnId, "completed") } });
 	          }, 5000);
 	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
+	        };
+
+	        if (delayedTurnStartReply) {
+	          const releasePath = STATE_PATH + ".release-turn";
+	          void waitForFile(releasePath, 8000).then(() => {
+	            send({ id: message.id, result: { turn: buildTurn(turnId) } });
+	            startInterruptibleTurn();
+	          }).catch((error) => {
+	            console.error(error.message);
+	            process.exit(1);
+	          });
+	        } else if (BEHAVIOR === "interruptible-slow-task") {
+	          startInterruptibleTurn();
 	        } else if (BEHAVIOR === "slow-task") {
 	          emitTurnCompletedLater(thread.id, turnId, items, 400);
 	        } else {

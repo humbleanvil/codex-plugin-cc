@@ -106,7 +106,7 @@ function fixture(t, behavior) {
     }
     fs.rmSync(root, { force: true, recursive: true });
   });
-  return { root, repo, other, stateDir, lifecycle, connect };
+  return { root, repo, other, stateDir, lifecycle, connect, fakeStateFile: path.join(binDir, "fake-codex-state.json") };
 }
 
 const start = (worktree, overrides = {}) => ({
@@ -262,4 +262,45 @@ test("provider text stays in explicit result reads and cannot dispatch from a ho
     assert.doesNotMatch(context, /fixture-secret-marker|workspace-write/);
   }
   assert.equal((await data(client, "list", {})).jobs.length, 1);
+});
+
+test("cancel before native IDs can retry once the exact turn becomes available", { timeout: 15_000 }, async (t) => {
+  const { repo, connect, lifecycle, fakeStateFile } = fixture(t, "delayed-interruptible-turn-reply");
+  lifecycle("SessionStart");
+  const client = await connect();
+  const { jobId } = await data(client, "start", start(repo));
+
+  let nativeTurn;
+  const launchDeadline = Date.now() + 5000;
+  while (!nativeTurn && Date.now() < launchDeadline) {
+    try {
+      nativeTurn = JSON.parse(fs.readFileSync(fakeStateFile, "utf8")).lastTurnStart;
+    } catch (error) {
+      if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+    }
+    if (!nativeTurn) await delay(20);
+  }
+  assert.ok(nativeTurn, "fake Codex received turn/start");
+
+  const first = await data(client, "cancel", { jobId, operationId: "before-native-reply" });
+  assert.equal(first.status, "running");
+  assert.equal(first.interrupt, "not-attempted");
+  assert.equal(first.turnId, null);
+  fs.writeFileSync(`${fakeStateFile}.release-turn`, "release\n");
+
+  let running = await data(client, "get", { jobId });
+  const replyDeadline = Date.now() + 5000;
+  while (!running.turnId && Date.now() < replyDeadline) {
+    await delay(50);
+    running = await data(client, "get", { jobId });
+  }
+  assert.equal(running.threadId, nativeTurn.threadId);
+  assert.equal(running.turnId, nativeTurn.turnId);
+  const retry = await data(client, "cancel", { jobId, operationId: "after-native-reply" });
+  assert.equal(retry.interrupt, "accepted");
+  assert.equal((await data(client, "wait", { jobId, timeoutMs: 5000 })).status, "cancelled");
+  assert.equal((await data(client, "cancel", { jobId, operationId: "after-native-reply" })).interrupt, "accepted");
+  assert.deepEqual(JSON.parse(fs.readFileSync(fakeStateFile, "utf8")).lastInterrupt, {
+    threadId: nativeTurn.threadId, turnId: nativeTurn.turnId
+  });
 });

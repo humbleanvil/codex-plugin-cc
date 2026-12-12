@@ -285,10 +285,15 @@ async function main() {
             const result = await appClient.request(message.method, params);
             send(socket, { id: message.id, result });
           } catch (error) {
-            send(socket, {
-              id: message.id,
-              error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)
-            });
+            if (Number.isInteger(error?.rpcCode)) {
+              send(socket, {
+                id: message.id,
+                error: buildJsonRpcError(error.rpcCode, error.message)
+              });
+            } else {
+              socket.destroy();
+              void shutdown(server, { preserveLog: true }).finally(() => process.exit(1));
+            }
           } finally {
             pendingNativeRequests -= 1;
             scheduleIdleShutdown();
@@ -338,10 +343,18 @@ async function main() {
             activeRequestSocket = null;
           }
         } catch (error) {
-          send(socket, {
-            id: message.id,
-            error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)
-          });
+          if (Number.isInteger(error?.rpcCode)) {
+            send(socket, {
+              id: message.id,
+              error: buildJsonRpcError(error.rpcCode, error.message)
+            });
+          } else {
+            // A transport failure may happen after the native operation dispatched.
+            // Dropping the worker connection preserves that uncertainty instead of
+            // presenting it as a definite JSON-RPC rejection.
+            socket.destroy();
+            void shutdown(server, { preserveLog: true }).finally(() => process.exit(1));
+          }
           if (activeRequestSocket === socket) {
             activeRequestSocket = null;
           }
