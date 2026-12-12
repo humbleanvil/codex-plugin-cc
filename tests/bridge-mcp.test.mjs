@@ -112,8 +112,12 @@ function fixture(t, behavior, isolatedNative = false) {
     const initialized = await request("initialize", { protocolVersion: "2025-11-25", capabilities: {},
       clientInfo: { name: "test", version: "1" } });
     assert.equal(initialized.result.protocolVersion, "2025-11-25");
+    assert.deepEqual(initialized.result.serverInfo, { name: "codex-bridge", version: "1.2.0" });
     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
     return {
+      async listTools() {
+        return request("tools/list", {});
+      },
       async call(name, args) {
         const response = await request("tools/call", { name, arguments: args });
         assert.ok(response.result, JSON.stringify(response));
@@ -143,6 +147,22 @@ function fixture(t, behavior, isolatedNative = false) {
 const start = (worktree, overrides = {}) => ({
   requestId: "request-1", worktree, taskKey: "synthetic-task", role: "reviewer",
   permissionProfile: "read-only", prompt: "Review the disposable repository.", ...overrides
+});
+
+test("MCP start schema advertises optional model and effort controls", { timeout: 10_000 }, async (t) => {
+  const { connect } = fixture(t);
+  const client = await connect();
+  const response = await client.listTools();
+  const startTool = response.result.tools.find((item) => item.name === "start");
+  assert.ok(startTool);
+  assert.deepEqual(startTool.inputSchema.properties.model, {
+    type: "string", minLength: 1, maxLength: 128, pattern: "\\S"
+  });
+  assert.deepEqual(startTool.inputSchema.properties.effort, {
+    type: "string", minLength: 1, maxLength: 16, pattern: "\\S"
+  });
+  assert.equal(startTool.inputSchema.required.includes("model"), false);
+  assert.equal(startTool.inputSchema.required.includes("effort"), false);
 });
 
 async function data(client, name, args) {

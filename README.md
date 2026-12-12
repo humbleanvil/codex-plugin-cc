@@ -23,29 +23,69 @@ they already have.
 
 ## Install
 
-To try this fork from a local checkout, start Claude Code in the intended Git worktree with
-`claude --plugin-dir /absolute/path/to/codex-plugin-cc/plugins/codex`. Start a new Claude
-session after updating the plugin. Run `/codex:setup` to check CLI availability and sign-in.
+This repository is the Humble Anvil fork. Its bridge release is version 1.2.0.
+The OpenAI marketplace is a separate upstream distribution and does not provide
+this fork's structured model/effort selection.
 
-The upstream distribution is available through the OpenAI marketplace. Add the marketplace in Claude Code:
+### Pinned fork checkout
+
+For a source-pinned run, check out an exact reviewed commit from this fork:
 
 ```bash
-/plugin marketplace add openai/codex-plugin-cc
+git clone https://github.com/humbleanvil/codex-plugin-cc.git
+cd codex-plugin-cc
+git fetch origin <reviewed-fork-commit>
+git checkout --detach <reviewed-fork-commit>
 ```
 
-Install the plugin:
+Replace `<reviewed-fork-commit>` with the full commit SHA for the fork revision
+you want to run. From the project worktree where you want Claude Code to run,
+start a new session and load the checkout with its absolute path:
 
 ```bash
+claude --plugin-dir /absolute/path/to/codex-plugin-cc/plugins/codex
+```
+
+### Packaged fork install and update
+
+The fork retains the marketplace key `openai-codex` and plugin name `codex`,
+which are also used by upstream. Before installing or updating, open `/plugin`
+and verify that `openai-codex` points to `humbleanvil/codex-plugin-cc`. Do not
+add a second marketplace or install a parallel `codex` plugin under the same
+identity. If the registered source is upstream, use the pinned fork checkout
+above or deliberately switch the registered source before updating.
+If the fork source is pinned to a fixed older tag such as v1.1.0, refreshing
+that tag cannot deliver v1.2.0; use the pinned checkout above until you
+deliberately select an updateable fork ref.
+
+For a first-time packaged install, use a published fork ref containing
+version 1.2.0. Pin the marketplace checkout to that branch or tag when one is
+available:
+
+```bash
+/plugin marketplace add humbleanvil/codex-plugin-cc#<published-fork-ref>
 /plugin install codex@openai-codex
 ```
 
-Reload plugins:
+For an existing installation whose verified source is the fork, update the
+marketplace and plugin after version 1.2.0 is available from that source:
 
 ```bash
-/reload-plugins
+# In a Claude Code session:
+/plugin marketplace update openai-codex
+
+# In a shell:
+claude plugin update codex@openai-codex
 ```
 
-Then run:
+Start a new Claude Code session after the update to load the new package.
+
+Claude Code gives cached marketplace installs a new copy when the computed
+plugin version changes. Version 1.2.0 identifies this bridge update; confirm
+the fork has it before running the update. See [Anthropic's version and update
+guidance](https://code.claude.com/docs/en/plugins/host-marketplace#release-a-new-version).
+
+After installing, run:
 
 ```bash
 /codex:setup

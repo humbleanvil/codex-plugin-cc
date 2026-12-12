@@ -172,6 +172,18 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(readme, /## Normal structured workflow/);
   assert.match(readme, /## Manual slash-command quickstart/);
   assert.ok(readme.indexOf("## Normal structured workflow") < readme.indexOf("## Manual slash-command quickstart"));
+  assert.match(readme, /### Pinned fork checkout/);
+  assert.match(readme, /git clone https:\/\/github\.com\/humbleanvil\/codex-plugin-cc\.git/);
+  assert.match(readme, /From the project worktree where you want Claude Code to run/);
+  assert.match(readme, /claude --plugin-dir \/absolute\/path\/to\/codex-plugin-cc\/plugins\/codex/);
+  assert.match(readme, /### Packaged fork install and update/);
+  assert.match(readme, /verify that `openai-codex` points to `humbleanvil\/codex-plugin-cc`/);
+  assert.match(readme, /fixed older tag such as v1\.1\.0/);
+  assert.match(readme, /refreshing\nthat tag cannot deliver v1\.2\.0/);
+  assert.match(readme, /\/plugin marketplace update openai-codex/);
+  assert.match(readme, /claude plugin update codex@openai-codex/);
+  assert.match(readme, /Start a new Claude Code session after the update/);
+  assert.doesNotMatch(readme, /\/plugin marketplace add openai\/codex-plugin-cc/);
   assert.match(readme, /### `\/codex:setup`/);
   assert.match(readme, /### `\/codex:review`/);
   assert.match(readme, /### `\/codex:adversarial-review`/);
