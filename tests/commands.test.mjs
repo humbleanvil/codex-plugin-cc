@@ -133,6 +133,9 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(agent, /prefer foreground for a small, clearly bounded rescue request/i);
   assert.match(agent, /If the user did not explicitly choose `--background` or `--wait` and the task looks complicated, open-ended, multi-step, or likely to keep Codex running for a long time, prefer background execution/i);
   assert.match(agent, /Use exactly one `Bash` call/i);
+  assert.match(agent, /Add `--write` only when the user explicitly requests implementation or file changes/i);
+  assert.match(agent, /Without explicit `--resume`, forward the request as a fresh `task` run/i);
+  assert.doesNotMatch(agent, /If the user is clearly asking to continue prior Codex work/i);
   assert.match(agent, /Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own/i);
   assert.match(agent, /Do not call `review`, `adversarial-review`, `status`, `result`, or `cancel`/i);
   assert.match(agent, /Leave `--effort` unset unless the user explicitly requests a specific reasoning effort/i);
@@ -148,6 +151,9 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(runtimeSkill, /Do not call `setup`, `review`, `adversarial-review`, `status`, `result`, or `cancel`/i);
   assert.match(runtimeSkill, /use the `gpt-5-4-prompting` skill to rewrite the user's request into a tighter Codex prompt/i);
   assert.match(runtimeSkill, /That prompt drafting is the only Claude-side work allowed/i);
+  assert.match(runtimeSkill, /Add `--write` only when the user explicitly requests implementation or file changes/i);
+  assert.match(runtimeSkill, /Without explicit `--resume`, use a fresh `task` run/i);
+  assert.doesNotMatch(runtimeSkill, /task --resume-last.*keep going|resume.*apply the top fix/i);
   assert.match(runtimeSkill, /Leave `--effort` unset unless the user explicitly requests a specific effort/i);
   assert.match(runtimeSkill, /Leave model unset by default/i);
   assert.match(runtimeSkill, /Map `spark` to `--model gpt-5\.3-codex-spark`/i);
@@ -163,6 +169,9 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(readme, /continue a previous Codex task/i);
   assert.match(readme, /Manual compatibility route that hands an explicitly requested task/i);
   assert.match(readme, /Result selection evidence distinguishes caller requests/i);
+  assert.match(readme, /## Normal structured workflow/);
+  assert.match(readme, /## Manual slash-command quickstart/);
+  assert.ok(readme.indexOf("## Normal structured workflow") < readme.indexOf("## Manual slash-command quickstart"));
   assert.match(readme, /### `\/codex:setup`/);
   assert.match(readme, /### `\/codex:review`/);
   assert.match(readme, /### `\/codex:adversarial-review`/);

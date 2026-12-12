@@ -9,6 +9,7 @@ they already have.
 
 ## What You Get
 
+- The `bridge` MCP server for normal direct structured delegation and independent reviews
 - `/codex:review` for a normal read-only Codex review
 - `/codex:adversarial-review` for a steerable challenge review
 - `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, and `/codex:cancel` to delegate work, hand off sessions, and manage background jobs
@@ -69,7 +70,19 @@ After install, you should see:
 - the slash commands listed below
 - the `codex:codex-rescue` subagent in `/agents`
 
-One simple first run is:
+## Normal structured workflow
+
+Use the `bridge` MCP tools for an authorized implementation task or independent
+review. After granting the exact worktree from a trusted terminal, call
+`start` with the request ID, task key, role, permission profile, focused prompt,
+and optional model/effort selection. Use the same job ID with `wait`, `result`,
+and `ack`. The [structured delegation guide](#structured-delegation) documents
+grants, recovery, permission profiles, and exact resume behavior.
+
+## Manual slash-command quickstart
+
+The slash commands and standalone CLI remain an explicit manual route. One
+manual first run is:
 
 ```bash
 /codex:review --background
