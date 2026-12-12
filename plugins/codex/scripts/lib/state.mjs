@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 const STATE_VERSION = 2;
 const PLUGIN_DATA_ENV = "CLAUDE_PLUGIN_DATA";
 const STATE_DIR_ENV = "CODEX_COMPANION_STATE_DIR";
+const LEGACY_STATE_DIR_ENV = "CODEX_COMPANION_LEGACY_STATE_DIR";
 const FALLBACK_STATE_ROOT_DIR = path.join(os.homedir(), ".codex", "state", "codex-companion");
 const STATE_FILE_NAME = "state.sqlite";
 const LEGACY_STATE_FILE_NAME = "state.json";
@@ -154,6 +155,12 @@ function legacyStateDirForIdentity(identity) {
   const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
   const hash = createHash("sha256").update(workspaceRoot).digest("hex").slice(0, 16);
   const suffix = `${slug}-${hash}`;
+  const explicitProfile = Boolean(process.env[STATE_DIR_ENV] || process.env.CODEX_COMPANION_TRUST_PROFILE);
+  if (explicitProfile) {
+    const roots = [path.join(resolveStateDir(), suffix)];
+    if (process.env[LEGACY_STATE_DIR_ENV]) roots.push(path.join(path.resolve(process.env[LEGACY_STATE_DIR_ENV]), suffix));
+    return [...new Set(roots)];
+  }
   const roots = [];
   if (process.env[PLUGIN_DATA_ENV]) roots.push(path.join(process.env[PLUGIN_DATA_ENV], "state", suffix));
   roots.push(path.join(FALLBACK_STATE_ROOT_DIR, suffix));

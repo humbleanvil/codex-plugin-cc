@@ -83,6 +83,25 @@ function seedStateFromJson(cwd, serializedState) {
   }
 }
 
+function withStateDir(stateDir, action) {
+  const previousStateDir = process.env.CODEX_COMPANION_STATE_DIR;
+  process.env.CODEX_COMPANION_STATE_DIR = stateDir;
+  try {
+    return action();
+  } finally {
+    if (previousStateDir === undefined) delete process.env.CODEX_COMPANION_STATE_DIR;
+    else process.env.CODEX_COMPANION_STATE_DIR = previousStateDir;
+  }
+}
+
+function seedStateFromJsonAt(cwd, serializedState, stateDir) {
+  return withStateDir(stateDir, () => seedStateFromJson(cwd, serializedState));
+}
+
+function loadStateAt(cwd, stateDir) {
+  return withStateDir(stateDir, () => loadState(cwd));
+}
+
 function seedBrokerSession(cwd, session, { leaseMs } = {}) {
   const ownerId = "runtime-test-owner";
   const claim = beginBrokerStartup(cwd, { ownerId, leaseMs });
@@ -1749,7 +1768,7 @@ test("result returns the stored output for the latest finished job by default", 
 
 test("result without a job id prefers the latest finished job from the current Claude session", () => {
   const workspace = makeTempDir();
-  const stateDir = resolveStateDir(workspace);
+  const stateDir = makeTempDir("codex-plugin-state-");
   const jobsDir = path.join(stateDir, "jobs");
   fs.mkdirSync(jobsDir, { recursive: true });
 
@@ -1793,7 +1812,7 @@ test("result without a job id prefers the latest finished job from the current C
     "utf8"
   );
 
-  seedStateFromJson(workspace, `${JSON.stringify(
+  seedStateFromJsonAt(workspace, `${JSON.stringify(
       {
         version: 1,
         config: { stopReviewGate: false },
@@ -1824,12 +1843,13 @@ test("result without a job id prefers the latest finished job from the current C
       },
       null,
       2
-    )}\n`);
+    )}\n`, stateDir);
 
   const result = run("node", [SCRIPT, "result"], {
     cwd: workspace,
     env: {
       ...process.env,
+      CODEX_COMPANION_STATE_DIR: stateDir,
       CODEX_COMPANION_SESSION_ID: "sess-current"
     }
   });
@@ -1998,19 +2018,19 @@ test("cancel without a job id ignores active jobs from other Claude sessions", (
   assert.equal(cancel.status, 1);
   assert.match(cancel.stderr, /No active Codex jobs to cancel for this session\./);
 
-  const state = loadState(workspace);
+  const state = loadStateAt(workspace, stateDir);
   assert.equal(state.jobs[0].status, "running");
 });
 
 test("cancel with a job id can still target an active job from another Claude session", () => {
   const workspace = makeTempDir();
-  const stateDir = resolveStateDir(workspace);
+  const stateDir = makeTempDir("codex-plugin-state-");
   const jobsDir = path.join(stateDir, "jobs");
   fs.mkdirSync(jobsDir, { recursive: true });
 
   const logFile = path.join(jobsDir, "task-other.log");
   fs.writeFileSync(logFile, "", "utf8");
-  seedStateFromJson(workspace, `${JSON.stringify(
+  seedStateFromJsonAt(workspace, `${JSON.stringify(
       {
         version: 1,
         config: { stopReviewGate: false },
@@ -2029,10 +2049,11 @@ test("cancel with a job id can still target an active job from another Claude se
       },
       null,
       2
-    )}\n`);
+    )}\n`, stateDir);
 
   const env = {
     ...process.env,
+    CODEX_COMPANION_STATE_DIR: stateDir,
     CODEX_COMPANION_SESSION_ID: "sess-current"
   };
   const cancel = run("node", [SCRIPT, "cancel", "task-other", "--json"], {
@@ -2042,7 +2063,7 @@ test("cancel with a job id can still target an active job from another Claude se
   assert.equal(cancel.status, 0, cancel.stderr);
   assert.equal(JSON.parse(cancel.stdout).jobId, "task-other");
 
-  const state = loadState(workspace);
+  const state = loadStateAt(workspace, stateDir);
   assert.equal(state.jobs[0].status, "running");
   assert.ok(state.jobs[0].cancelRequestedAt);
 });

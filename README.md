@@ -315,6 +315,9 @@ report a successful execution.
 Close old sessions, finish or explicitly cancel old background jobs, and stop
 old brokers before opening the new plugin. The bridge imports quiescent
 upstream JSON into the registered worktree's rows and keeps a local backup.
+An isolated profile searches its own legacy layout. To import from a separate
+legacy location into that profile, explicitly set `CODEX_COMPANION_LEGACY_STATE_DIR`
+to the old state root during registration.
 If import reports active jobs or invalid legacy data, inspect the original
 files before retrying. If registration detects an experimental per-worktree
 SQLite file, stop its clients and broker, preserve the old directory and any

@@ -63,8 +63,10 @@ function usePluginData() {
   const ownedWorkspaces = [];
   const prior = process.env.CLAUDE_PLUGIN_DATA;
   const priorStateRoot = process.env.CODEX_COMPANION_STATE_DIR;
+  const priorLegacyRoot = process.env.CODEX_COMPANION_LEGACY_STATE_DIR;
   process.env.CLAUDE_PLUGIN_DATA = pluginDataDir;
   process.env.CODEX_COMPANION_STATE_DIR = stateDir;
+  process.env.CODEX_COMPANION_LEGACY_STATE_DIR = path.join(pluginDataDir, "explicit-legacy-root");
   const cleanup = () => {
     if (prior == null) {
       delete process.env.CLAUDE_PLUGIN_DATA;
@@ -73,6 +75,8 @@ function usePluginData() {
     }
     if (priorStateRoot == null) delete process.env.CODEX_COMPANION_STATE_DIR;
     else process.env.CODEX_COMPANION_STATE_DIR = priorStateRoot;
+    if (priorLegacyRoot == null) delete process.env.CODEX_COMPANION_LEGACY_STATE_DIR;
+    else process.env.CODEX_COMPANION_LEGACY_STATE_DIR = priorLegacyRoot;
     for (const workspace of ownedWorkspaces) fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(pluginDataDir, { recursive: true, force: true });
   };
@@ -86,12 +90,16 @@ function usePluginData() {
   return cleanup;
 }
 
-function legacyStateDir(workspace) {
+function legacySuffix(workspace) {
   const root = fs.realpathSync.native(workspace);
   const slugSource = path.basename(root) || "workspace";
   const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
   const hash = createHash("sha256").update(root).digest("hex").slice(0, 16);
-  return path.join(process.env.CLAUDE_PLUGIN_DATA, "state", `${slug}-${hash}`);
+  return `${slug}-${hash}`;
+}
+
+function legacyStateDir(workspace) {
+  return path.join(process.env.CODEX_COMPANION_LEGACY_STATE_DIR, legacySuffix(workspace));
 }
 
 function admission(workspace, overrides = {}) {
@@ -122,7 +130,7 @@ function runNodeScript(source, args = [], options = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["--input-type=module", "-e", source, ...args], {
       cwd: options.cwd,
-      env: { ...process.env, NODE_NO_WARNINGS: "1" },
+      env: childEnvironment(options),
       stdio: ["ignore", "pipe", "pipe"]
     });
     let stdout = "";
@@ -132,6 +140,12 @@ function runNodeScript(source, args = [], options = {}) {
     child.on("error", reject);
     child.on("close", (code) => resolve({ code, stdout, stderr }));
   });
+}
+
+function childEnvironment(options = {}) {
+  const env = { ...process.env, ...(options.env ?? {}), NODE_NO_WARNINGS: "1" };
+  for (const key of options.unsetEnv ?? []) delete env[key];
+  return env;
 }
 
 function childApiScript(body) {
@@ -180,8 +194,12 @@ test("Git identity rejects an unregistered copy of a worktree .git pointer", () 
 test("fallback state resolves below the user's durable Codex data directory", () => {
   const prior = process.env.CLAUDE_PLUGIN_DATA;
   const priorStateRoot = process.env.CODEX_COMPANION_STATE_DIR;
+  const priorLegacyRoot = process.env.CODEX_COMPANION_LEGACY_STATE_DIR;
+  const priorProfile = process.env.CODEX_COMPANION_TRUST_PROFILE;
   delete process.env.CLAUDE_PLUGIN_DATA;
   delete process.env.CODEX_COMPANION_STATE_DIR;
+  delete process.env.CODEX_COMPANION_LEGACY_STATE_DIR;
+  delete process.env.CODEX_COMPANION_TRUST_PROFILE;
   const workspace = makeTempDir();
   try {
     const stateDir = resolveStateDir(workspace);
@@ -193,6 +211,10 @@ test("fallback state resolves below the user's durable Codex data directory", ()
     else process.env.CLAUDE_PLUGIN_DATA = prior;
     if (priorStateRoot == null) delete process.env.CODEX_COMPANION_STATE_DIR;
     else process.env.CODEX_COMPANION_STATE_DIR = priorStateRoot;
+    if (priorLegacyRoot == null) delete process.env.CODEX_COMPANION_LEGACY_STATE_DIR;
+    else process.env.CODEX_COMPANION_LEGACY_STATE_DIR = priorLegacyRoot;
+    if (priorProfile == null) delete process.env.CODEX_COMPANION_TRUST_PROFILE;
+    else process.env.CODEX_COMPANION_TRUST_PROFILE = priorProfile;
   }
 });
 
@@ -321,31 +343,84 @@ test("unreleased per-worktree SQLite evidence blocks registration without being 
   }
 });
 
-test("old temporary fallback migrates into the stable private store and preserves logs", () => {
+test("isolated explicit roots ignore implicit plugin and temporary legacy data", () => {
   const cleanup = usePluginData();
-  let oldTempStateDir;
+  let tempLegacyDir;
   try {
     const workspace = cleanup.workspace();
-    const newStateDir = resolveStateDir(workspace);
-    oldTempStateDir = path.join(os.tmpdir(), "codex-companion", path.basename(legacyStateDir(workspace)));
-    fs.mkdirSync(path.join(oldTempStateDir, "jobs"), { recursive: true });
-    const logFile = path.join(oldTempStateDir, "jobs", "old-job.log");
-    fs.writeFileSync(logFile, "legacy log\n");
-    fs.writeFileSync(path.join(oldTempStateDir, "state.json"), JSON.stringify({
-      config: { stopReviewGate: false },
-      jobs: [{ id: "old-job", status: "completed", logFile }]
-    }));
-    fs.writeFileSync(path.join(oldTempStateDir, "jobs", "old-job.json"), JSON.stringify({ id: "old-job", status: "completed", logFile, result: "from temp" }));
+    const suffix = legacySuffix(workspace);
+    const implicitPluginDir = path.join(process.env.CLAUDE_PLUGIN_DATA, "state", suffix);
+    tempLegacyDir = path.join(os.tmpdir(), "codex-companion", suffix);
+    delete process.env.CODEX_COMPANION_LEGACY_STATE_DIR;
+    for (const [directory, id] of [[implicitPluginDir, "implicit-plugin-job"], [tempLegacyDir, "implicit-temp-job"]]) {
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, "state.json"), JSON.stringify({ config: {}, jobs: [{ id, status: "completed" }] }));
+    }
 
-    const migrated = getJob(workspace, "old-job");
-    assert.equal(migrated.result, "from temp");
-    assert.equal(migrated.logFile, path.join(resolveJobsDir(workspace), "old-job.log"));
-    assert.equal(fs.readFileSync(migrated.logFile, "utf8"), "legacy log\n");
-    assert.equal(fs.existsSync(path.join(oldTempStateDir, "state.json")), false);
-    assert.equal(fs.existsSync(logFile), true);
+    assert.deepEqual(listJobs(workspace), []);
+    assert.equal(fs.existsSync(path.join(implicitPluginDir, "state.json")), true);
+    assert.equal(fs.existsSync(path.join(tempLegacyDir, "state.json")), true);
+    const db = new DatabaseSync(resolveStateFile(workspace));
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM worktree_migrations WHERE source_dir IS NOT NULL").get().count, 0);
+    db.close();
   } finally {
     cleanup();
-    if (oldTempStateDir) fs.rmSync(oldTempStateDir, { recursive: true, force: true });
+    if (tempLegacyDir) fs.rmSync(tempLegacyDir, { recursive: true, force: true });
+  }
+});
+
+test("explicit trust profiles ignore implicit CLAUDE legacy state", async () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    const pluginDataDir = process.env.CLAUDE_PLUGIN_DATA;
+    const suffix = legacySuffix(workspace);
+    const implicitPluginDir = path.join(pluginDataDir, "state", suffix);
+    fs.mkdirSync(implicitPluginDir, { recursive: true });
+    fs.writeFileSync(path.join(implicitPluginDir, "state.json"), JSON.stringify({ config: {}, jobs: [{ id: "profile-leak", status: "completed" }] }));
+    const home = makeTempDir();
+    try {
+      const source = `const store = await import(${JSON.stringify(pathToFileURL(modulePath).href)}); process.stdout.write(JSON.stringify(store.listJobs(process.argv[1])));`;
+      const child = await runNodeScript(source, [workspace], {
+        env: { HOME: home, CLAUDE_PLUGIN_DATA: pluginDataDir, CODEX_COMPANION_TRUST_PROFILE: "isolated-fixture" },
+        unsetEnv: ["CODEX_COMPANION_STATE_DIR", "CODEX_COMPANION_LEGACY_STATE_DIR"]
+      });
+      assert.equal(child.code, 0, child.stderr);
+      assert.deepEqual(JSON.parse(child.stdout), []);
+      assert.equal(fs.existsSync(path.join(implicitPluginDir, "state.json")), true);
+      const fallbackRoot = path.join(home, ".codex", "state");
+      assert.equal(fs.readdirSync(fallbackRoot).length, 1);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test("normal default still discovers the known CLAUDE legacy root", async () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    const pluginDataDir = process.env.CLAUDE_PLUGIN_DATA;
+    const legacyDir = path.join(pluginDataDir, "state", legacySuffix(workspace));
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, "state.json"), JSON.stringify({ config: {}, jobs: [{ id: "default-migration-job", status: "completed", result: "from known root" }] }));
+    const home = makeTempDir();
+    try {
+      const source = `const store = await import(${JSON.stringify(pathToFileURL(modulePath).href)}); process.stdout.write(JSON.stringify(store.listJobs(process.argv[1])));`;
+      const child = await runNodeScript(source, [workspace], {
+        env: { HOME: home, CLAUDE_PLUGIN_DATA: pluginDataDir },
+        unsetEnv: ["CODEX_COMPANION_STATE_DIR", "CODEX_COMPANION_TRUST_PROFILE", "CODEX_COMPANION_LEGACY_STATE_DIR"]
+      });
+      assert.equal(child.code, 0, child.stderr);
+      assert.equal(JSON.parse(child.stdout)[0].id, "default-migration-job");
+      assert.equal(fs.existsSync(path.join(legacyDir, "state.json")), false);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  } finally {
+    cleanup();
   }
 });
 
