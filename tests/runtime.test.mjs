@@ -1112,6 +1112,56 @@ test("native review does not infer a terminal result when its app-server stream 
   assert.match(`${result.stdout}\n${result.stderr}`, /unknown|exited|closed|terminal/i);
 });
 
+for (const route of ["review", "adversarial-review"]) {
+  for (const terminalStatus of ["failed", "interrupted"]) {
+    test(`${route} waits for a delayed native ${terminalStatus} after final text`, () => {
+      const repo = makeTempDir();
+      const binDir = makeTempDir();
+      const terminalDelayMs = 400;
+      installFakeCodex(binDir, "delayed-terminal-after-final-text");
+      initRuntimeRepo(repo);
+      fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+      run("git", ["add", "README.md"], { cwd: repo });
+      run("git", ["commit", "-m", "init"], { cwd: repo });
+      fs.writeFileSync(path.join(repo, "README.md"), "changed\n");
+
+      const env = buildEnv(binDir);
+      env.FAKE_CODEX_TERMINAL_STATUS = terminalStatus;
+      env.FAKE_CODEX_TERMINAL_DELAY_MS = String(terminalDelayMs);
+      const command = route === "review"
+        ? [SCRIPT, "review", "--json"]
+        : [SCRIPT, "adversarial-review", "--json"];
+      const result = run("node", command, { cwd: repo, env });
+
+      assert.equal(result.status, 1, result.stderr);
+      const payload = JSON.parse(result.stdout);
+      assert.equal(payload.codex.status, 1);
+
+      const state = loadState(repo);
+      assert.equal(state.jobs.length, 1);
+      const job = state.jobs[0];
+      assert.equal(job.status, terminalStatus === "interrupted" ? "cancelled" : "failed");
+      assert.equal(job.ownerOutcome, "terminal");
+      assert.ok(job.threadId);
+      assert.ok(job.turnId);
+      assert.match(fs.readFileSync(job.logFile, "utf8"), new RegExp(`Native turn terminal: ${terminalStatus}\\.`));
+
+      const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+      assert.equal(route === "review" ? fakeState.reviewStartCount : fakeState.turnStartCount, 1);
+      assert.equal(fakeState.lastTerminal.threadId, job.threadId);
+      assert.equal(fakeState.lastTerminal.turnId, job.turnId);
+      assert.equal(fakeState.lastTerminal.status, terminalStatus);
+      assert.ok(fakeState.lastTerminal.at - fakeState.lastFinalItemAt >= terminalDelayMs - 50);
+      const thread = fakeState.threads.find((candidate) => candidate.id === job.threadId);
+      const turn = thread?.turns.find((candidate) => candidate.id === job.turnId);
+      assert.equal(turn?.status, terminalStatus);
+      assert.ok(turn.items.some((item) => route === "review"
+        ? item.type === "exitedReviewMode"
+        : item.type === "agentMessage" && item.phase === "final_answer"));
+    });
+  }
+}
+
 test("adversarial review does not infer completion after a subagent-only terminal event", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();

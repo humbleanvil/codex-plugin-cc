@@ -223,6 +223,41 @@ function emitTurnCompleted(threadId, turnId, item, sendTerminal = true) {
   }
 }
 
+function emitFinalItemsThenTerminal(threadId, turnId, items, terminalStatus, delayMs) {
+  const completedItems = items.map((entry) => entry?.completed ?? entry?.started).filter(Boolean);
+  const finalItem = [...items].reverse().find((entry) => entry?.completed)?.completed;
+  send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
+  for (const entry of items) {
+    if (entry?.started) {
+      send({ method: "item/started", params: { threadId, turnId, item: entry.started } });
+    }
+    if (entry?.completed) {
+      if (entry.completed === finalItem) {
+        const state = loadState();
+        state.lastFinalItemAt = Date.now();
+        saveState(state);
+      }
+      send({ method: "item/completed", params: { threadId, turnId, item: entry.completed } });
+    }
+  }
+  setTimeout(() => {
+    const terminalState = loadState();
+    const terminalAt = Date.now();
+    recordTurn(terminalState, threadId, turnId, terminalStatus, completedItems);
+    terminalState.lastTerminal = { threadId, turnId, status: terminalStatus, at: terminalAt };
+    saveState(terminalState);
+    send({ method: "turn/completed", params: { threadId, turn: buildTurn(turnId, terminalStatus) } });
+  }, delayMs);
+}
+
+function delayedTerminalAfterFinalText(threadId, turnId, items) {
+  const allowedStatuses = new Set(["failed", "interrupted"]);
+  const requestedStatus = process.env.FAKE_CODEX_TERMINAL_STATUS;
+  const terminalStatus = allowedStatuses.has(requestedStatus) ? requestedStatus : "failed";
+  const delayMs = Math.max(0, Number(process.env.FAKE_CODEX_TERMINAL_DELAY_MS) || 400);
+  emitFinalItemsThenTerminal(threadId, turnId, items, terminalStatus, delayMs);
+}
+
 function emitTurnCompletedLater(threadId, turnId, item, delayMs) {
   setTimeout(() => {
     emitTurnCompleted(threadId, turnId, item);
@@ -466,6 +501,7 @@ rl.on("line", (line) => {
 
       case "review/start": {
         const thread = ensureThread(state, message.params.threadId);
+        state.reviewStartCount = (state.reviewStartCount ?? 0) + 1;
         let reviewThread = thread;
         if (message.params.delivery === "detached") {
           reviewThread = nextThread(state, thread.cwd, true);
@@ -498,6 +534,8 @@ rl.on("line", (line) => {
         if (BEHAVIOR === "review-terminal-notification-lost") {
           emitTurnCompleted(reviewThread.id, turnId, reviewItems, false);
           setTimeout(() => process.exit(0), 100);
+        } else if (BEHAVIOR === "delayed-terminal-after-final-text") {
+          delayedTerminalAfterFinalText(reviewThread.id, turnId, reviewItems);
         } else {
           emitTurnCompleted(reviewThread.id, turnId, reviewItems);
         }
@@ -686,6 +724,8 @@ rl.on("line", (line) => {
         if (BEHAVIOR === "terminal-notification-lost") {
 	          emitTurnCompleted(thread.id, turnId, items, false);
 	          setTimeout(() => process.exit(0), 100);
+        } else if (BEHAVIOR === "delayed-terminal-after-final-text") {
+          delayedTerminalAfterFinalText(thread.id, turnId, items);
 	        } else if (delayedTurnStartReply) {
 	          const releasePath = STATE_PATH + ".release-turn";
 	          void waitForFile(releasePath, 8000).then(() => {

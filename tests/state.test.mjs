@@ -318,6 +318,46 @@ test("migration imports terminal orphan records and rejects inconsistent file id
   }
 });
 
+test("legacy job ID collision across worktrees fails closed and preserves the second source", () => {
+  const cleanup = usePluginData();
+  const worktreeParent = makeTempDir();
+  let workspace;
+  const sibling = path.join(worktreeParent, "sibling");
+  try {
+    workspace = cleanup.workspace();
+    const added = run("git", ["worktree", "add", "--detach", sibling, "HEAD"], { cwd: workspace });
+    assert.equal(added.status, 0, added.stderr);
+
+    const firstLegacyDir = legacyStateDir(workspace);
+    fs.mkdirSync(firstLegacyDir, { recursive: true });
+    fs.writeFileSync(path.join(firstLegacyDir, "state.json"), JSON.stringify({
+      config: {}, jobs: [{ id: "shared-legacy-id", status: "completed", result: "first worktree" }]
+    }));
+    assert.equal(getJob(workspace, "shared-legacy-id").result, "first worktree");
+
+    const secondLegacyDir = legacyStateDir(sibling);
+    fs.mkdirSync(secondLegacyDir, { recursive: true });
+    const secondLegacyFile = path.join(secondLegacyDir, "state.json");
+    const secondLegacyBytes = Buffer.from(JSON.stringify({
+      config: {}, jobs: [{ id: "shared-legacy-id", status: "completed", result: "second worktree" }]
+    }));
+    fs.writeFileSync(secondLegacyFile, secondLegacyBytes);
+
+    assert.throws(() => listJobs(sibling), /Legacy job id shared-legacy-id already exists/);
+    assert.deepEqual(fs.readFileSync(secondLegacyFile), secondLegacyBytes);
+    assert.equal(getJob(workspace, "shared-legacy-id").result, "first worktree");
+    const db = new DatabaseSync(resolveStateFile(workspace));
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM jobs WHERE id='shared-legacy-id'").get().count, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM worktree_migrations").get().count, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM worktrees").get().count, 1);
+    db.close();
+  } finally {
+    if (workspace) run("git", ["worktree", "remove", "--force", sibling], { cwd: workspace });
+    fs.rmSync(worktreeParent, { recursive: true, force: true });
+    cleanup();
+  }
+});
+
 test("unreleased per-worktree SQLite evidence blocks registration without being changed", () => {
   const cleanup = usePluginData();
   try {
@@ -1022,6 +1062,44 @@ test("tracked execution persists exact progress and bounded output without stale
     assert.ok(Buffer.byteLength(JSON.stringify(saved.result)) <= MAX_JOB_RESULT_BYTES + 64);
     assert.ok(Buffer.byteLength(saved.rendered) <= MAX_JOB_RENDERED_BYTES);
     assert.ok(fs.statSync(logFile).size <= MAX_JOB_LOG_BYTES);
+  } finally {
+    cleanup();
+  }
+});
+
+test("structured results with many short fields fall back below the strict byte ceiling", async () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    const job = { id: "structured-result-job", workspaceRoot: workspace, title: "Structured result fixture" };
+    const execution = await runTrackedJob(job, async () => ({
+      exitStatus: 0,
+      terminalStatus: "completed",
+      payload: {
+        jobId: "native-job-exact",
+        status: "completed",
+        terminalStatus: "completed",
+        threadId: "native-thread-exact",
+        turnId: "native-turn-exact",
+        rawOutput: `useful-output-prefix ${"r".repeat(10_000)}`,
+        items: Array.from({ length: 70_000 }, () => "x")
+      },
+      rendered: "synthetic completion"
+    }));
+
+    const saved = getJob(workspace, job.id);
+    const serialized = JSON.stringify(saved.result);
+    assert.ok(Buffer.byteLength(serialized) <= MAX_JOB_RESULT_BYTES);
+    assert.equal(saved.resultTruncated, true);
+    assert.equal(saved.result.outputTruncated, true);
+    assert.equal(saved.result.jobId, "native-job-exact");
+    assert.equal(saved.result.status, "completed");
+    assert.equal(saved.result.terminalStatus, "completed");
+    assert.equal(saved.result.threadId, "native-thread-exact");
+    assert.equal(saved.result.turnId, "native-turn-exact");
+    assert.ok(Buffer.byteLength(saved.result.rawOutput) <= 2 * 1024);
+    assert.ok(saved.result.rawOutput.startsWith("useful-output-prefix"));
+    assert.equal(execution.terminalStatus, "completed");
   } finally {
     cleanup();
   }

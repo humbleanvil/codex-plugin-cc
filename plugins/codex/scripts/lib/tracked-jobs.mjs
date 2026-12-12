@@ -181,18 +181,61 @@ function shrinkJsonStrings(value, maxStringBytes) {
   return value;
 }
 
+function compactPayloadFallback(value, byteLimit) {
+  const truncated = { outputTruncated: true };
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    for (const key of ["jobId", "status", "terminalStatus", "threadId", "turnId"]) {
+      const field = value[key];
+      if (typeof field !== "string" && typeof field !== "number" && typeof field !== "boolean") continue;
+      truncated[key] = field;
+    }
+  }
+  const size = () => Buffer.byteLength(JSON.stringify(truncated));
+  for (const key of ["rawOutput", "summary"]) {
+    const field = value && typeof value === "object" && !Array.isArray(value) ? value[key] : null;
+    if (typeof field !== "string") continue;
+    let preview = boundedText(field, key === "rawOutput" ? 2 * 1024 : 512, "").value;
+    truncated[key] = preview;
+    while (size() > byteLimit && preview.length > 0) {
+      preview = preview.slice(0, Math.floor(preview.length / 2));
+      truncated[key] = preview;
+    }
+    if (size() > byteLimit) delete truncated[key];
+  }
+  if (size() <= byteLimit) return truncated;
+
+  for (const key of ["turnId", "threadId", "terminalStatus", "status", "jobId"]) {
+    if (size() <= byteLimit) break;
+    if (typeof truncated[key] !== "string") continue;
+    let identity = truncated[key];
+    while (size() > byteLimit && identity.length > 0) {
+      identity = identity.slice(0, Math.floor(identity.length / 2));
+      truncated[key] = identity;
+    }
+  }
+  if (size() <= byteLimit) return truncated;
+  return { outputTruncated: true };
+}
+
 function boundedPayload(value, byteLimit) {
   if (value == null) return { value: null, truncated: false };
   let encoded;
-  try { encoded = JSON.stringify(value); } catch { encoded = JSON.stringify(String(value)); }
+  try { encoded = JSON.stringify(value); } catch { return { value: compactPayloadFallback(null, byteLimit), truncated: true }; }
+  if (typeof encoded !== "string") return { value: compactPayloadFallback(null, byteLimit), truncated: true };
   if (Buffer.byteLength(encoded ?? "null") <= byteLimit) return { value, truncated: false };
   let maxStringBytes = Math.floor(byteLimit / 2);
-  let bounded = shrinkJsonStrings(JSON.parse(JSON.stringify(value)), maxStringBytes);
+  let bounded = shrinkJsonStrings(JSON.parse(encoded), maxStringBytes);
   while (Buffer.byteLength(JSON.stringify(bounded)) > byteLimit && maxStringBytes > 64) {
     maxStringBytes = Math.floor(maxStringBytes / 2);
     bounded = shrinkJsonStrings(bounded, maxStringBytes);
   }
-  if (bounded && typeof bounded === "object" && !Array.isArray(bounded)) bounded.outputTruncated = true;
+  if (bounded && typeof bounded === "object" && !Array.isArray(bounded)) {
+    bounded.outputTruncated = true;
+    if (Buffer.byteLength(JSON.stringify(bounded)) > byteLimit) bounded = compactPayloadFallback(value, byteLimit);
+  } else {
+    bounded = compactPayloadFallback(value, byteLimit);
+  }
+  if (Buffer.byteLength(JSON.stringify(bounded)) > byteLimit) throw new Error("Truncated job result could not be bounded to its storage limit.");
   return { value: bounded, truncated: true };
 }
 

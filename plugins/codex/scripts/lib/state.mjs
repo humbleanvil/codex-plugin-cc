@@ -481,19 +481,26 @@ function takeMigrationLock(stateDir) {
 
 function importLegacyState(db, legacy, identity) {
   if (!legacy) return;
+  const jobFileById = new Map((legacy.jobFiles ?? []).map(({ value }) => [value.id, value]));
+  const indexById = new Map((legacy.parsed?.jobs ?? []).map((job) => [job.id, job]));
+  const ids = new Set([...indexById.keys(), ...jobFileById.keys()]);
+  const priorJob = db.prepare("SELECT worktree_id FROM jobs WHERE id=?");
+  for (const id of ids) {
+    const existing = priorJob.get(id);
+    if (existing) {
+      throw new Error(`Legacy job id ${id} already exists in worktree ${existing.worktree_id}; refusing migration and preserving ${legacy.sourceDir}.`);
+    }
+  }
   const config = { ...defaultState().config, ...(legacy.parsed?.config ?? {}) };
   const putConfig = db.prepare("INSERT INTO config(worktree_id,key, value_json) VALUES (?, ?, ?) ON CONFLICT(worktree_id,key) DO UPDATE SET value_json = excluded.value_json");
   for (const [key, value] of Object.entries(config)) {
     putConfig.run(identity.worktreeId, key, JSON.stringify(value));
   }
-  const jobFileById = new Map((legacy.jobFiles ?? []).map(({ value }) => [value.id, value]));
   const insertJob = db.prepare(`
-    INSERT OR IGNORE INTO jobs(id,created_at,updated_at,status,payload_json,durable,repository_id,worktree_id,coordinator_id,writable,manual_uncorrelated,
+    INSERT INTO jobs(id,created_at,updated_at,status,payload_json,durable,repository_id,worktree_id,coordinator_id,writable,manual_uncorrelated,
       repository_root,worktree_root,task_key,role,owner_session_id,owner_session_generation)
     VALUES (?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?)
   `);
-  const indexById = new Map((legacy.parsed?.jobs ?? []).map((job) => [job.id, job]));
-  const ids = new Set([...indexById.keys(), ...jobFileById.keys()]);
   for (const id of ids) {
     const indexRecord = indexById.get(id) ?? {};
     const job = { ...indexRecord, ...(jobFileById.get(id) ?? {}) };

@@ -164,7 +164,7 @@ function resultView(job) {
     ...(job.result?.terminalStatus ? { nativeStatus: job.result.terminalStatus } : {}),
     ...(job.status === "failed" ? { error: "Codex execution failed. Inspect the job log for details." } : {}),
     modelOutput: raw.slice(0, 2500),
-    truncated: raw.length > 2500,
+    truncated: Boolean(job.resultTruncated || job.result?.resultTruncated || job.result?.outputTruncated || raw.length > 2500),
     unresolved: ["verification claims require independent review"]
   };
 }
