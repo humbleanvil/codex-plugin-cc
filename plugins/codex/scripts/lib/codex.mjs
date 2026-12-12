@@ -28,6 +28,7 @@
  *   lastAgentMessage: string,
  *   reviewText: string,
  *   reasoningSummary: string[],
+ *   usage: unknown,
  *   error: unknown,
  *   messages: Array<{ lifecycle: string, phase: string | null, text: string }>,
  *   fileChanges: ThreadItem[],
@@ -346,6 +347,7 @@ function createTurnCaptureState(threadId, options = {}) {
     messages: [],
     fileChanges: [],
     commandExecutions: [],
+    usage: null,
     onProgress: options.onProgress ?? null
   };
 }
@@ -541,6 +543,11 @@ function applyTurnNotification(state, message) {
             }
           : {}
       );
+      break;
+    case "thread/tokenUsage/updated":
+      if (message.params.threadId === state.threadId && message.params.turnId === state.turnId) {
+        state.usage = message.params.tokenUsage ?? null;
+      }
       break;
     case "item/started":
       recordItem(state, message.params.item, "started", message.params.threadId ?? null);
@@ -1373,6 +1380,7 @@ export async function runAppServerTurn(cwd, options = {}) {
 
   return withAppServer(cwd, async (client) => {
     let threadId;
+    let threadSelection;
     const durable = options.durable === true;
     const expectedWorkspace = durable ? fs.realpathSync(options.expectedWorkspace ?? cwd) : null;
     const sandbox = options.sandbox ?? "read-only";
@@ -1384,6 +1392,12 @@ export async function runAppServerTurn(cwd, options = {}) {
         sandbox,
         ephemeral: false
       });
+      threadSelection = {
+        model: response.model ?? null,
+        reasoningEffort: response.reasoningEffort ?? null,
+        sandbox: response.sandbox ?? null,
+        provenance: "thread/resume response"
+      };
       threadId = durable
         ? verifyDurableThread(response, options.resumeThreadId, expectedWorkspace, sandbox)
         : response.thread.id;
@@ -1395,6 +1409,12 @@ export async function runAppServerTurn(cwd, options = {}) {
         ephemeral: durable || options.persistThread ? false : true,
         threadName: options.persistThread ? options.threadName : options.threadName ?? null
       });
+      threadSelection = {
+        model: response.model ?? null,
+        reasoningEffort: response.reasoningEffort ?? null,
+        sandbox: response.sandbox ?? null,
+        provenance: "thread/start response"
+      };
       threadId = durable
         ? verifyDurableThread(response, null, expectedWorkspace, sandbox)
         : response.thread.id;
@@ -1437,6 +1457,8 @@ export async function runAppServerTurn(cwd, options = {}) {
       turnId: turnState.turnId,
       finalMessage: turnState.lastAgentMessage,
       reasoningSummary: turnState.reasoningSummary,
+      usage: turnState.usage,
+      nativeSelection: threadSelection,
       turn: turnState.finalTurn,
       error: turnState.error,
       stderr: cleanCodexStderr(client.stderr),

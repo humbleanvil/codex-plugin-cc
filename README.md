@@ -130,7 +130,9 @@ This command is read-only. It does not fix code.
 
 ### `/codex:rescue`
 
-Hands a task to Codex through the `codex:codex-rescue` subagent.
+Manual compatibility route that hands an explicitly requested task to Codex
+through the `codex:codex-rescue` subagent. For authorized durable work and
+independent reviews, use the direct structured `bridge` tools below.
 
 Use it when you want Codex to:
 
@@ -277,7 +279,12 @@ permissions and Codex's native sandbox govern access outside the bridge.
 
 - Use `worktrees` to discover granted worktrees. Use `start` with the exact
   root, a stable request ID, a task key, a role, the permission profile and
-  a focused prompt. Retry a lost reply using identical arguments and request ID.
+  a focused prompt. Optional `model` and `effort` selections accept the same
+  native values as the companion CLI; `spark` normalizes to
+  `gpt-5.3-codex-spark`, and effort is case-normalized from `none`, `minimal`,
+  `low`, `medium`, `high`, or `xhigh`. Retry a lost reply using identical
+  arguments and request ID. Omitted selections keep the native defaults and
+  the v1.1 request identity.
 - The bridge admits one unresolved writer per repository task and one per
   worktree. Independent worktrees can run concurrently. Manual writable jobs
   can provide `--task-key` to share that key. Writable manual jobs without a
@@ -295,7 +302,13 @@ permissions and Codex's native sandbox govern access outside the bridge.
   interrupt remains pending until Codex reports a terminal outcome. If an
   interrupt was `not-attempted`, wait for exact IDs before requesting it with
   a new operation ID. Use `resume` with a new request ID on a known terminal
-  native thread and within the current worktree grant.
+  native thread and within the current worktree grant. Resume targets the
+  exact terminal thread and carries forward its original role, permission
+  profile, model, and effort selection. It is admitted only while the current
+  Git HEAD matches the predecessor's admitted source revision. Start a new job
+  for changed source. Result selection evidence distinguishes caller requests,
+  native thread configuration, and turn-effective selection; unknown
+  turn-effective values remain unknown.
 - Closing Claude detaches jobs. `claude --resume <session-id>` recovers the
   same coordinator grants. Startup and compaction hooks surface a compact job
   summary, and paginated discovery can recover older work. An unknown job

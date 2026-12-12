@@ -210,6 +210,10 @@ function emitTurnCompleted(threadId, turnId, item, sendTerminal = true) {
   recordTurn(state, threadId, turnId, "completed", items.map((entry) => entry?.completed ?? entry?.started).filter(Boolean));
   saveState(state);
   send({ method: "turn/started", params: { threadId, turn: buildTurn(turnId) } });
+  send({ method: "thread/tokenUsage/updated", params: {
+    threadId, turnId,
+    tokenUsage: { total: { inputTokens: 7, outputTokens: 3 }, last: { inputTokens: 7, outputTokens: 3 }, modelContextWindow: 128000 }
+  } });
   for (const entry of items) {
     if (entry && entry.started) {
       send({ method: "item/started", params: { threadId, turnId, item: entry.started } });
@@ -703,6 +707,10 @@ rl.on("line", (line) => {
 
 	        const startInterruptibleTurn = () => {
 	          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+	          send({ method: "thread/tokenUsage/updated", params: {
+	            threadId: thread.id, turnId,
+	            tokenUsage: { total: { inputTokens: 7, outputTokens: 3 }, last: { inputTokens: 7, outputTokens: 3 }, modelContextWindow: 128000 }
+	          } });
 	          const timer = setTimeout(() => {
 	            if (!interruptibleTurns.has(turnId)) {
 	              return;

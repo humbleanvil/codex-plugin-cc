@@ -3,7 +3,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { cancelExactJob, enqueueDelegatedTask, reconcileExactJob } from "./codex-companion.mjs";
+import {
+  cancelExactJob, enqueueDelegatedTask, normalizeReasoningEffort, normalizeRequestedModel,
+  reconcileExactJob
+} from "./codex-companion.mjs";
 import { steerAppServerTurn } from "./lib/codex.mjs";
 import { runCommandChecked } from "./lib/process.mjs";
 import {
@@ -29,6 +32,8 @@ const IDENTIFIER = "^[a-zA-Z0-9][a-zA-Z0-9._:-]*$";
 const id = { type: "string", minLength: 1, maxLength: 128, pattern: IDENTIFIER };
 const prompt = { type: "string", minLength: 1, maxLength: 32_000, pattern: "\\S" };
 const permissionProfile = { type: "string", enum: ["read-only", "workspace-write"] };
+const selectedModel = { type: "string", minLength: 1, maxLength: 128, pattern: "\\S" };
+const selectedEffort = { type: "string", minLength: 1, maxLength: 16, pattern: "\\S" };
 const jobId = { ...id, description: "Exact bridge job ID." };
 const logPageBytes = 8192;
 const page = { cursor: { type: "string", minLength: 1, maxLength: 512 },
@@ -42,7 +47,7 @@ const tools = [
   tool("start", "Start one Codex job in an explicitly authorized worktree. Retry with the identical request ID and arguments after a lost reply.",
     ["requestId", "worktree", "taskKey", "role", "permissionProfile", "prompt"],
     { requestId: id, worktree: { type: "string", minLength: 1, maxLength: 4096 },
-      taskKey: id, role: id, permissionProfile, prompt }),
+      taskKey: id, role: id, permissionProfile, prompt, model: selectedModel, effort: selectedEffort }),
   tool("worktrees", "List worktrees explicitly authorized for this Claude session.", [], page),
   tool("list", "List scoped jobs, with unresolved and unread jobs first. Use nextCursor to continue.", [], page),
   tool("get", "Get compact status for an exact job.", ["jobId"], { jobId }),
@@ -128,6 +133,17 @@ function terminal(job) {
   return ["completed", "failed", "cancelled", "interrupted", "abandoned", "not-dispatched"].includes(job.status);
 }
 
+function selection(job) {
+  const specified = job.request && (Object.hasOwn(job.request, "model") || Object.hasOwn(job.request, "effort"));
+  return {
+    requested: specified
+      ? { model: job.request.model ?? null, effort: job.request.effort ?? null, provenance: "request" }
+      : { model: null, effort: null, provenance: "not-specified" },
+    nativeThread: job.result?.nativeSelection ?? null,
+    turnEffective: job.result?.turnEffective ?? { model: null, effort: null, provenance: "unknown" }
+  };
+}
+
 function compact(job) {
   return {
     jobId: job.id,
@@ -137,6 +153,7 @@ function compact(job) {
     worktree: job.workspaceRoot,
     taskKey: job.taskKey ?? null,
     role: job.role ?? null,
+    selection: selection(job),
     threadId: job.threadId ?? null,
     turnId: job.turnId ?? null,
     ...(job.sourceCut ? { sourceCut: job.sourceCut } : {}),
@@ -218,13 +235,13 @@ async function callTool(name, args) {
     if (!job) throw new InputError("Job unavailable for this session and its grants.");
     return job;
   };
-  const submit = (scope, fields) => {
+  const submit = (scope, fields, admittedSourceCut = sourceCut(scope.worktreeRoot)) => {
     requireWritePermission(scope, fields.permissionProfile);
     const result = enqueueDelegatedTask({
       ...fields, worktreeRoot: scope.worktreeRoot, worktreeId: scope.worktreeId,
       repositoryId: scope.repositoryId, grantGeneration: scope.grant.grantGeneration,
       ownerSessionId, ownerSessionGeneration: ownerGeneration,
-      sourceCut: sourceCut(scope.worktreeRoot)
+      sourceCut: admittedSourceCut
     });
     if (result.activeKey || result.job?.sessionId !== ownerSessionId) {
       throw new InputError("The requested execution key or request identity is already reserved.");
@@ -240,7 +257,22 @@ async function callTool(name, args) {
     if (args.role === "reviewer" && args.permissionProfile !== "read-only") {
       throw new InputError("The reviewer role requires read-only permission.");
     }
-    return submit(authorizedWorktree(args.worktree, ownerSessionId), args);
+    let model;
+    let effort;
+    try {
+      model = Object.hasOwn(args, "model") ? normalizeRequestedModel(args.model) : undefined;
+      effort = Object.hasOwn(args, "effort") ? normalizeReasoningEffort(args.effort) : undefined;
+    } catch (error) {
+      throw new InputError(error.message);
+    }
+    if ((Object.hasOwn(args, "model") && !model) || (Object.hasOwn(args, "effort") && !effort)) {
+      throw new InputError("Model and effort selections must not be blank.");
+    }
+    return submit(authorizedWorktree(args.worktree, ownerSessionId), {
+      ...args,
+      ...(model !== undefined ? { model } : {}),
+      ...(effort !== undefined ? { effort } : {})
+    });
   }
 
   let job = readOwned();
@@ -266,10 +298,16 @@ async function callTool(name, args) {
       if (!terminal(job) || job.status === "abandoned" || !job.threadId) {
         throw new InputError("A known terminal thread is required.");
       }
+      const resumeSourceCut = sourceCut(worktreeRoot);
+      if (!job.sourceCut?.head || resumeSourceCut.head !== job.sourceCut.head) {
+        throw new InputError("Resume requires the original admitted source revision. Start a new job for changed source.");
+      }
       return submit(liveScope(), {
         requestId: args.requestId, prompt: args.prompt, taskKey: job.taskKey, role: job.role,
-        permissionProfile: job.permissionProfile, resumeFromJobId: job.id, resumeThreadId: job.threadId
-      });
+        permissionProfile: job.permissionProfile, resumeFromJobId: job.id, resumeThreadId: job.threadId,
+        ...(job.request && Object.hasOwn(job.request, "model") ? { model: job.request.model } : {}),
+        ...(job.request && Object.hasOwn(job.request, "effort") ? { effort: job.request.effort } : {})
+      }, resumeSourceCut);
     case "reconcile": {
       liveScope();
       const resolved = await reconcileExactJob(worktreeRoot, job.id, () => {

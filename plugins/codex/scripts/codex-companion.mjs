@@ -111,7 +111,7 @@ function outputCommandResult(payload, rendered, asJson) {
   outputResult(asJson ? payload : rendered, asJson);
 }
 
-function normalizeRequestedModel(model) {
+export function normalizeRequestedModel(model) {
   if (model == null) {
     return null;
   }
@@ -122,7 +122,7 @@ function normalizeRequestedModel(model) {
   return MODEL_ALIASES.get(normalized.toLowerCase()) ?? normalized;
 }
 
-function normalizeReasoningEffort(effort) {
+export function normalizeReasoningEffort(effort) {
   if (effort == null) {
     return null;
   }
@@ -555,6 +555,7 @@ async function executeTaskRun(request) {
     turnId: result.turnId,
     terminalStatus: result.turn?.status ?? null,
     usage: result.usage ?? null,
+    nativeSelection: result.nativeSelection ?? null,
     rawOutput,
     touchedFiles: result.touchedFiles,
     reasoningSummary: result.reasoningSummary
@@ -761,7 +762,9 @@ export function enqueueDelegatedTask(input) {
     prompt: input.prompt,
     write,
     resumeThreadId: input.resumeThreadId ?? null,
-    delegated: true
+    delegated: true,
+    ...(input.model !== undefined ? { model: input.model } : {}),
+    ...(input.effort !== undefined ? { effort: input.effort } : {})
   };
   const admission = admitJob(input.worktreeRoot, {
     requestId: input.requestId,

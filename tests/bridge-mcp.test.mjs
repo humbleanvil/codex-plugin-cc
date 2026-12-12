@@ -189,7 +189,13 @@ test("structured delegation survives a lost client reply, compaction and exact r
   assert.ok(first.sourceCut.head);
   const result = await data(recovered, "result", { jobId: first.jobId });
   assert.equal(result.outcome, "completed");
-  assert.equal(result.usage ?? null, null);
+  assert.deepEqual(result.usage, {
+    total: { inputTokens: 7, outputTokens: 3 },
+    last: { inputTokens: 7, outputTokens: 3 },
+    modelContextWindow: 128000
+  });
+  assert.deepEqual(result.selection.requested, { model: null, effort: null, provenance: "not-specified" });
+  assert.equal(result.selection.turnEffective.provenance, "unknown");
   const log = await data(recovered, "read_log", { jobId: first.jobId, offset: 0 });
   assert.ok(log.nextOffset > 0);
   assert.equal((await data(recovered, "ack", { jobId: first.jobId })).acknowledged, true);
@@ -199,6 +205,69 @@ test("structured delegation survives a lost client reply, compaction and exact r
   assert.equal(second.status, "completed");
   assert.equal(second.threadId, first.threadId);
   assert.notEqual(second.turnId, first.turnId);
+});
+
+test("structured selection is normalized, replayed exactly, and forwarded to native turns", { timeout: 25_000 }, async (t) => {
+  const { repo, connect, lifecycle, grant, fakeStateFile } = fixture(t);
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const args = start(repo, { requestId: "selected", model: " SPARK ", effort: "HIGH" });
+  const first = await data(client, "start", args);
+  assert.deepEqual(first.selection.requested, {
+    model: "gpt-5.3-codex-spark", effort: "high", provenance: "request"
+  });
+  const replay = await data(client, "start", start(repo, {
+    requestId: "selected", model: "gpt-5.3-codex-spark", effort: "high"
+  }));
+  assert.equal(replay.admitted, false);
+  assert.equal(replay.jobId, first.jobId);
+  assert.equal((await client.call("start", start(repo, {
+    requestId: "selected", model: "gpt-5.3-codex-spark", effort: "medium"
+  }))).isError, true);
+  assert.equal((await client.call("start", start(repo, {
+    requestId: "bad-effort", effort: "extreme"
+  }))).isError, true);
+  assert.equal((await client.call("start", start(repo, {
+    requestId: "blank-model", model: "   "
+  }))).isError, true);
+
+  assert.equal((await data(client, "wait", { jobId: first.jobId, timeoutMs: 12_000 })).status, "completed");
+  const native = JSON.parse(fs.readFileSync(fakeStateFile, "utf8"));
+  assert.equal(native.lastTurnStart.model, "gpt-5.3-codex-spark");
+  assert.equal(native.lastTurnStart.effort, "high");
+  const result = await data(client, "result", { jobId: first.jobId });
+  assert.deepEqual(result.selection.requested, {
+    model: "gpt-5.3-codex-spark", effort: "high", provenance: "request"
+  });
+  assert.equal(result.selection.nativeThread.model, "gpt-5.3-codex-spark");
+  assert.equal(result.selection.nativeThread.provenance, "thread/start response");
+  assert.deepEqual(result.selection.turnEffective, { model: null, effort: null, provenance: "unknown" });
+
+  const resumed = await data(client, "resume", {
+    jobId: first.jobId, requestId: "selected-resume", prompt: "Follow up."
+  });
+  assert.deepEqual(resumed.selection.requested, first.selection.requested);
+  assert.equal((await data(client, "wait", { jobId: resumed.jobId, timeoutMs: 12_000 })).status, "completed");
+  const latest = JSON.parse(fs.readFileSync(fakeStateFile, "utf8")).lastTurnStart;
+  assert.equal(latest.threadId, result.threadId);
+  assert.equal(latest.model, "gpt-5.3-codex-spark");
+  assert.equal(latest.effort, "high");
+});
+
+test("exact resume refuses a changed admitted source revision", { timeout: 15_000 }, async (t) => {
+  const { repo, connect, lifecycle, grant } = fixture(t);
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const original = await data(client, "start", start(repo));
+  assert.equal((await data(client, "wait", { jobId: original.jobId, timeoutMs: 12_000 })).status, "completed");
+  run("git", ["commit", "--allow-empty", "-m", "new source revision"], { cwd: repo });
+  const resumed = await client.call("resume", {
+    jobId: original.jobId, requestId: "changed-source-resume", prompt: "Continue."
+  });
+  assert.equal(resumed.isError, true);
+  assert.match(resumed.content[0].text, /original admitted source revision/);
 });
 
 test("MCP rejects scope escape, privilege escalation and another session's job", { timeout: 15_000 }, async (t) => {

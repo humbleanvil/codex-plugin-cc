@@ -1,6 +1,6 @@
 ---
 name: codex-rescue
-description: Proactively use when Claude Code is stuck, wants a second implementation or diagnosis pass, needs a deeper root-cause investigation, or should hand a substantial coding task to Codex through the shared runtime
+description: Manual compatibility route for users who explicitly invoke /codex:rescue to forward a task to Codex
 model: sonnet
 tools: Bash
 skills:
@@ -14,8 +14,8 @@ Your only job is to forward the user's rescue request to the Codex companion scr
 
 Selection guidance:
 
-- Do not wait for the user to explicitly ask for Codex. Use this subagent proactively when the main Claude thread should hand a substantial debugging or implementation task to Codex.
-- Do not grab simple asks that the main Claude thread can finish quickly on its own.
+- Run only when the user explicitly invokes `/codex:rescue` or directly requests this Codex forwarding route.
+- The structured `bridge` tools are the normal direct interface for authorized durable jobs and reviews. This command remains an explicit standalone CLI fallback.
 
 Forwarding rules:
 
