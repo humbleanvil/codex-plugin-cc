@@ -471,7 +471,7 @@ test("unclaimed launch intent and older unread results survive paginated recover
         const claim = state.claimJob(cwd, job.id, ownerId);
         if (!claim.claimed) throw Error("Fixture claim failed");
         state.updateJob(cwd, job.id, { status: "completed", completedAt: new Date().toISOString(),
-          result: { rawOutput: "retained fixture result" } }, { ownerId, ownerGeneration: claim.ownerGeneration });
+          result: { rawOutput: "retained fixture result" } }, { ownerId, ownerGeneration: claim.ownerGeneration, authoritativeTerminal: true });
       }
     `);
     assert.equal(seeded.status, 0, seeded.stderr);
@@ -498,6 +498,98 @@ test("unclaimed launch intent and older unread results survive paginated recover
   assert.equal(fs.existsSync(fakeStateFile), false);
 });
 
+test("native task and review starts stop before dispatch when authorization fails", async (t) => {
+  const { repo, env, fakeStateFile } = fixture(t);
+  const checked = simulation(repo, env, `
+    import assert from "node:assert/strict";
+    import { runAppServerReview, runAppServerTurn } from ${JSON.stringify(nativeModule.href)};
+    let checks = 0;
+    const beforeTurnStart = ({ threadId }) => {
+      assert.ok(threadId);
+      checks++;
+      throw new Error("Dispatch denied by fixture");
+    };
+    const refused = { message: "Dispatch denied by fixture", requestNotSent: true };
+    await assert.rejects(runAppServerTurn(cwd, {
+      prompt: "Read a synthetic fixture.", sandbox: "read-only", beforeTurnStart
+    }), refused);
+    await assert.rejects(runAppServerReview(cwd, {
+      target: { type: "uncommittedChanges" }, beforeTurnStart
+    }), refused);
+    assert.equal(checks, 2);
+  `);
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(fakeStateFile, "utf8")).nextTurnId, 1);
+});
+
+test("expired writer cannot dispatch or admit a replacement until it proves no native start", async (t) => {
+  const { repo, env, fakeStateFile } = fixture(t);
+  const checked = simulation(repo, env, `
+    import assert from "node:assert/strict";
+    import { DatabaseSync } from "node:sqlite";
+    import { runTrackedJob } from ${JSON.stringify(trackedModule.href)};
+    import { runAppServerTurn } from ${JSON.stringify(nativeModule.href)};
+    const job = { id: "suspended-writer", workspaceRoot: cwd, write: true };
+    const replacement = { ...job, id: "replacement-writer" };
+    const start = (id, ownerContext) => runAppServerTurn(cwd, {
+      prompt: "Edit a synthetic fixture.", sandbox: "workspace-write",
+      beforeTurnStart() {
+        const { authorized, reason } = state.authorizeJobDispatch(cwd, id, ownerContext);
+        if (!authorized) throw new Error(reason);
+      }
+    });
+    await assert.rejects(runTrackedJob(job, async (ownerContext) => {
+      const db = new DatabaseSync(state.resolveStateFile(cwd));
+      db.prepare("UPDATE jobs SET heartbeat_at=? WHERE id=?").run(Date.now() - 90_000, job.id);
+      db.close();
+      const lateProgress = state.updateJob(cwd, job.id, { phase: "late-progress" }, ownerContext);
+      assert.equal(lateProgress.updated, false);
+      assert.equal(lateProgress.job.status, "unknown");
+      assert.throws(() => state.settleUnknownJob(cwd, job.id, {
+        disposition: "abandoned", evidence: "Our fixture cannot prove quiescence", confirmAbandon: true
+      }), /claimed/);
+      assert.throws(() => state.upsertJob(cwd, replacement), /unresolved writer/);
+      return start(job.id, ownerContext);
+    }), { message: "not-running", requestNotSent: true });
+    assert.equal(state.getJob(cwd, job.id).status, "failed");
+    const result = await runTrackedJob(replacement, async (ownerContext) => {
+      const native = await start(replacement.id, ownerContext);
+      return { exitStatus: native.status, terminalStatus: native.turn.status,
+        threadId: native.threadId, turnId: native.turnId };
+    });
+    assert.equal(result.terminalStatus, "completed");
+    assert.equal(state.getJob(cwd, replacement.id).status, "completed");
+  `);
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(fakeStateFile, "utf8")).turnStartCount, 1);
+});
+
+test("log append failure preserves the tracked native terminal receipt", (t) => {
+  const { repo, env } = fixture(t);
+  const completed = simulation(repo, env, `
+    import assert from "node:assert/strict";
+    import fs from "node:fs";
+    import { createJobLogFile, runTrackedJob } from ${JSON.stringify(trackedModule.href)};
+    const job = { id: "log-write-failure", workspaceRoot: cwd, title: "Test log failure" };
+    const logFile = createJobLogFile(cwd, job.id, job.title);
+    const execution = { exitStatus: 0, terminalStatus: "completed", threadId: "thread-exact",
+      turnId: "turn-exact", payload: { rawOutput: "retained" }, rendered: "retained" };
+    const returned = await runTrackedJob(job, async () => {
+      fs.unlinkSync(logFile);
+      fs.mkdirSync(logFile);
+      return execution;
+    }, { logFile });
+    const saved = state.getJob(cwd, job.id);
+    assert.deepEqual(returned, execution);
+    assert.equal(saved.status, "completed");
+    assert.equal(saved.threadId, execution.threadId);
+    assert.equal(saved.turnId, execution.turnId);
+    assert.deepEqual(saved.result, execution.payload);
+  `);
+  assert.equal(completed.status, 0, completed.stderr);
+  assert.match(completed.stderr, /Job log write failed/);
+});
+
 for (const stage of ["native-start", "native-completion"]) {
   test(`reconcile exact terminal outcome after worker exits at ${stage}`, { timeout: 20_000 }, async (t) => {
     const { repo, env, connect, lifecycle, grant } = fixture(t, stage === "native-start" ? "interruptible-slow-task" : undefined);
@@ -508,8 +600,8 @@ for (const stage of ["native-start", "native-completion"]) {
       import { createJobProgressUpdater, runTrackedJob } from ${JSON.stringify(trackedModule.href)};
       import { runAppServerTurn } from ${JSON.stringify(nativeModule.href)};
       const job = admit(${JSON.stringify(jobId)});
-      const progress = createJobProgressUpdater(cwd, job.id);
-      await runTrackedJob(job, async () => {
+      await runTrackedJob(job, async (ownerContext) => {
+        const progress = createJobProgressUpdater(cwd, job.id, { ownerContext });
         const result = await runAppServerTurn(cwd, {
           prompt: "Read a synthetic fixture.", sandbox: "read-only", persistThread: true,
           durable: true, requireBroker: true, expectedWorkspace: cwd,

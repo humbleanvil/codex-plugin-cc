@@ -7,9 +7,7 @@ import {
   claimJob,
   getJob,
   heartbeatJob,
-  markOwnerDetached,
   resolveJobLogFile,
-  resolveJobsDir,
   updateJob,
   upsertJob
 } from "./state.mjs";
@@ -21,12 +19,6 @@ export const MAX_JOB_LOG_BYTES = 512 * 1024;
 export const MAX_JOB_RESULT_BYTES = 192 * 1024;
 export const MAX_JOB_RENDERED_BYTES = 64 * 1024;
 const LOG_TRUNCATION_MARKER = "\n[log truncated at 524288 bytes]\n";
-
-const ownershipByJob = new Map();
-
-function ownershipKey(workspaceRoot, jobId) {
-  return `${resolveJobsDir(workspaceRoot)}:${jobId}`;
-}
 
 export function nowIso() {
   return new Date().toISOString();
@@ -266,7 +258,7 @@ export function createJobRecord(base, options = {}) {
   };
 }
 
-export function createJobProgressUpdater(workspaceRoot, jobId, options = {}) {
+export function createJobProgressUpdater(workspaceRoot, jobId, { ownerContext }) {
   let lastPhase = null;
   let lastThreadId = null;
   let lastTurnId = null;
@@ -298,17 +290,16 @@ export function createJobProgressUpdater(workspaceRoot, jobId, options = {}) {
       return;
     }
 
-    const ownerContext = options.ownerContext ?? ownershipByJob.get(ownershipKey(workspaceRoot, jobId));
-    const current = getJob(workspaceRoot, jobId);
-    if (current?.ownerId) {
-      if (!ownerContext?.ownerId || ownerContext.ownerGeneration == null) {
-        return;
-      }
-      updateJob(workspaceRoot, jobId, patch, ownerContext);
-      return;
-    }
-    upsertJob(workspaceRoot, patch);
+    updateJob(workspaceRoot, jobId, patch, ownerContext);
   };
+}
+
+function writeDiagnostic(write) {
+  try {
+    write();
+  } catch (error) {
+    process.stderr.write(`[codex] Job log write failed: ${error.message}\n`);
+  }
 }
 
 export function createProgressReporter({ stderr = false, logFile = null, onEvent = null } = {}) {
@@ -322,15 +313,17 @@ export function createProgressReporter({ stderr = false, logFile = null, onEvent
     if (stderr && stderrMessage) {
       process.stderr.write(`[codex] ${stderrMessage}\n`);
     }
-    appendLogLine(logFile, event.message);
-    appendLogBlock(logFile, event.logTitle, event.logBody);
     onEvent?.(event);
+    writeDiagnostic(() => {
+      appendLogLine(logFile, event.message);
+      appendLogBlock(logFile, event.logTitle, event.logBody);
+    });
   };
 }
 
 export async function runTrackedJob(job, runner, options = {}) {
   const ownerId = options.ownerId ?? randomUUID();
-  const ownerKey = ownershipKey(job.workspaceRoot, job.id);
+  const logFile = options.logFile ?? job.logFile ?? null;
   const existing = getJob(job.workspaceRoot, job.id);
   if (!existing) {
     if (job.durable) {
@@ -340,7 +333,7 @@ export async function runTrackedJob(job, runner, options = {}) {
       ...job,
       status: "queued",
       phase: "queued",
-      logFile: options.logFile ?? job.logFile ?? null
+      logFile
     });
   }
   const claim = claimJob(job.workspaceRoot, job.id, ownerId);
@@ -354,35 +347,46 @@ export async function runTrackedJob(job, runner, options = {}) {
     };
   }
   const ownerContext = { ownerId, ownerGeneration: claim.ownerGeneration };
-  ownershipByJob.set(ownerKey, ownerContext);
-  const runningRecord = {
-    ...claim.job,
-    status: "running",
-    startedAt: claim.job?.startedAt ?? nowIso(),
-    phase: "starting",
-    pid: process.pid,
-    logFile: options.logFile ?? job.logFile ?? null
-  };
   const heartbeat = setInterval(() => {
     try {
       heartbeatJob(job.workspaceRoot, job.id, ownerContext);
     } catch (error) {
-      appendLogLine(options.logFile ?? job.logFile ?? null, `Worker heartbeat persistence failed: ${error.message}`);
+      writeDiagnostic(() => appendLogLine(logFile, `Worker heartbeat persistence failed: ${error.message}`));
     }
   }, 5_000);
   heartbeat.unref();
 
   try {
-    const ownerMetadata = updateJob(job.workspaceRoot, job.id, {
-      startedAt: runningRecord.startedAt,
-      phase: runningRecord.phase,
-      pid: runningRecord.pid,
-      logFile: runningRecord.logFile
-    }, ownerContext);
-    if (!ownerMetadata.updated) {
-      throw new Error(`Job ${job.id} startup metadata was rejected because worker ownership changed.`);
+    let execution;
+    try {
+      const ownerMetadata = updateJob(job.workspaceRoot, job.id, {
+        startedAt: claim.job?.startedAt ?? nowIso(),
+        phase: "starting",
+        pid: process.pid,
+        logFile
+      }, ownerContext);
+      if (!ownerMetadata.updated) {
+        throw new Error(`Job ${job.id} startup metadata was rejected because worker ownership changed.`);
+      }
+      execution = await runner(ownerContext);
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      const completedAt = nowIso();
+      const outcomeUnknown = Boolean(error?.executionOutcomeUnknown);
+      const cancelled = Boolean(error?.executionCancelled);
+      const status = outcomeUnknown ? "unknown" : cancelled ? "cancelled" : "failed";
+      updateJob(job.workspaceRoot, job.id, {
+        status,
+        phase: status,
+        errorMessage,
+        pid: null,
+        completedAt,
+        ownerOutcome: outcomeUnknown ? "unknown" : "terminal",
+        logFile
+      }, { ...ownerContext, authoritativeTerminal: !outcomeUnknown });
+      throw error;
     }
-    const execution = await runner();
+
     const boundedResult = boundedPayload(execution.payload, MAX_JOB_RESULT_BYTES);
     const boundedRendered = boundedText(execution.rendered, MAX_JOB_RENDERED_BYTES);
     const completionStatus =
@@ -390,11 +394,10 @@ export async function runTrackedJob(job, runner, options = {}) {
         ? "cancelled"
         : execution.terminalStatus ?? (execution.exitStatus === 0 ? "completed" : execution.executionOutcomeUnknown ? "unknown" : "failed");
     const completedAt = nowIso();
-    const latest = getJob(job.workspaceRoot, job.id);
     const result = updateJob(job.workspaceRoot, job.id, {
       status: completionStatus,
-      threadId: execution.threadId ?? latest?.threadId ?? null,
-      turnId: execution.turnId ?? latest?.turnId ?? null,
+      ...(execution.threadId && { threadId: execution.threadId }),
+      ...(execution.turnId && { turnId: execution.turnId }),
       pid: null,
       phase: completionStatus === "completed" ? "done" : completionStatus,
       completedAt,
@@ -404,36 +407,13 @@ export async function runTrackedJob(job, runner, options = {}) {
       renderedTruncated: boundedRendered.truncated,
       summary: execution.summary,
       ownerOutcome: completionStatus === "unknown" ? "unknown" : "terminal",
-    }, ownerContext);
+    }, { ...ownerContext, authoritativeTerminal: completionStatus !== "unknown" });
     if (!result.updated) {
       throw new Error(`Job ${job.id} completion was rejected because worker ownership changed.`);
     }
-    if (completionStatus === "unknown") {
-      markOwnerDetached(job.workspaceRoot, job.id, { ...ownerContext, outcome: "unknown" });
-    }
-    appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", boundedRendered.value);
+    writeDiagnostic(() => appendLogBlock(logFile, "Final output", boundedRendered.value));
     return execution;
-  } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    const completedAt = nowIso();
-    const outcomeUnknown = Boolean(error?.executionOutcomeUnknown);
-    const cancelled = Boolean(error?.executionCancelled);
-    const status = outcomeUnknown ? "unknown" : cancelled ? "cancelled" : "failed";
-    updateJob(job.workspaceRoot, job.id, {
-      status,
-      phase: status,
-      errorMessage,
-      pid: null,
-      completedAt,
-      ownerOutcome: outcomeUnknown ? "unknown" : "terminal",
-      logFile: options.logFile ?? job.logFile ?? runningRecord.logFile ?? null
-    }, ownerContext);
-    if (outcomeUnknown) {
-      markOwnerDetached(job.workspaceRoot, job.id, { ...ownerContext, outcome: "unknown" });
-    }
-    throw error;
   } finally {
     clearInterval(heartbeat);
-    ownershipByJob.delete(ownerKey);
   }
 }

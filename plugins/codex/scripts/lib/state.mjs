@@ -20,6 +20,8 @@ const HEARTBEAT_TIMEOUT_MS = 30_000;
 const MAX_RETAINED_PER_WORKTREE = 50;
 const MAX_RETAINED_PER_REPOSITORY = 250;
 const MAX_RETAINED_TOTAL = 1_000;
+const TERMINAL_JOB_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted", "abandoned", "not-dispatched"]);
+const WORKER_TERMINAL_JOB_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted"]);
 
 function nowIso() {
   return new Date().toISOString();
@@ -340,6 +342,13 @@ function createSchema(db) {
       backup_dir TEXT,
       imported_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS legacy_cleanup_receipts (
+      worktree_id TEXT PRIMARY KEY REFERENCES worktree_migrations(worktree_id),
+      source_dir TEXT NOT NULL,
+      backup_dir TEXT NOT NULL,
+      manifest_json TEXT NOT NULL,
+      committed_at TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS jobs (
       id TEXT PRIMARY KEY,
       created_at TEXT NOT NULL,
@@ -479,11 +488,15 @@ function takeMigrationLock(stateDir) {
   throw new Error("Timed out waiting for state migration to finish; retry the operation.");
 }
 
-function importLegacyState(db, legacy, identity) {
-  if (!legacy) return;
+function legacyJobIds(legacy) {
   const jobFileById = new Map((legacy.jobFiles ?? []).map(({ value }) => [value.id, value]));
   const indexById = new Map((legacy.parsed?.jobs ?? []).map((job) => [job.id, job]));
-  const ids = new Set([...indexById.keys(), ...jobFileById.keys()]);
+  return { jobFileById, indexById, ids: new Set([...indexById.keys(), ...jobFileById.keys()]) };
+}
+
+function assertLegacyJobIdsAvailable(db, legacy) {
+  if (!legacy) return;
+  const { ids } = legacyJobIds(legacy);
   const priorJob = db.prepare("SELECT worktree_id FROM jobs WHERE id=?");
   for (const id of ids) {
     const existing = priorJob.get(id);
@@ -491,6 +504,12 @@ function importLegacyState(db, legacy, identity) {
       throw new Error(`Legacy job id ${id} already exists in worktree ${existing.worktree_id}; refusing migration and preserving ${legacy.sourceDir}.`);
     }
   }
+}
+
+function importLegacyState(db, legacy, identity) {
+  if (!legacy) return;
+  const { jobFileById, indexById, ids } = legacyJobIds(legacy);
+  assertLegacyJobIdsAvailable(db, legacy);
   const config = { ...defaultState().config, ...(legacy.parsed?.config ?? {}) };
   const putConfig = db.prepare("INSERT INTO config(worktree_id,key, value_json) VALUES (?, ?, ?) ON CONFLICT(worktree_id,key) DO UPDATE SET value_json = excluded.value_json");
   for (const [key, value] of Object.entries(config)) {
@@ -524,11 +543,114 @@ function importLegacyState(db, legacy, identity) {
   }
 }
 
-function cleanupLegacyJson(legacy) {
+function legacyInputFiles(legacy) {
+  return [legacy?.legacyStateFile, ...(legacy?.jobFiles ?? []).map((entry) => entry.file), legacy?.brokerFile].filter(Boolean);
+}
+
+function legacyInputManifest(legacy) {
+  return legacyInputFiles(legacy).map((file) => ({
+    relativePath: path.relative(legacy.sourceDir, file).split(path.sep).join("/"),
+    sha256: createHash("sha256").update(fs.readFileSync(file)).digest("hex")
+  })).sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+}
+
+function verifyLegacyCleanupReceipt(legacy, receipt, worktreeId) {
+  if (!legacy || !receipt || legacy.sourceDir !== receipt.source_dir) {
+    throw new Error("Legacy source no longer matches its committed cleanup receipt; preserve it and resolve the migration manually.");
+  }
+  let original;
+  try { original = JSON.parse(String(receipt.manifest_json)); }
+  catch (error) { throw new Error("Committed legacy cleanup receipt is corrupt; refusing source retirement.", { cause: error }); }
+  if (!Array.isArray(original)) throw new Error("Committed legacy cleanup receipt has an unsupported manifest; refusing source retirement.");
+  const expected = new Map(original.map((entry) => [entry.relativePath, entry.sha256]));
+  const remaining = legacyInputManifest(legacy);
+  for (const entry of remaining) {
+    if (expected.get(entry.relativePath) !== entry.sha256) {
+      throw new Error(`Legacy source changed or gained an input after committed migration (${entry.relativePath}); refusing reimport or deletion.`);
+    }
+  }
+  if (receipt.backup_dir !== path.join(resolveStateDir(), "legacy-backups", worktreeId)) {
+    throw new Error("Committed legacy backup path is outside the installation cleanup area.");
+  }
+  const backupDir = path.join(receipt.backup_dir, "state-json-backup");
+  if (!regularDirectoryOrMissing(backupDir) || !regularFileOrMissing(path.join(backupDir, "backup-complete"))) {
+    throw new Error("Committed legacy backup is missing or incomplete; refusing source retirement.");
+  }
+  let backupManifest;
+  try { backupManifest = JSON.parse(fs.readFileSync(path.join(backupDir, "manifest.json"), "utf8")); }
+  catch (error) { throw new Error("Committed legacy backup manifest is corrupt; refusing source retirement.", { cause: error }); }
+  const backupFiles = original.map((entry) => ({ name: path.basename(entry.relativePath), sha256: entry.sha256 })).sort((left, right) => left.name.localeCompare(right.name));
+  if (new Set(backupFiles.map((entry) => entry.name)).size !== backupFiles.length || backupManifest.sourceDir !== receipt.source_dir || JSON.stringify(backupManifest.files) !== JSON.stringify(backupFiles)) {
+    throw new Error("Committed legacy backup does not match its cleanup receipt; refusing source retirement.");
+  }
+  for (const entry of backupFiles) {
+    const file = path.join(backupDir, entry.name);
+    if (!regularFileOrMissing(file) || createHash("sha256").update(fs.readFileSync(file)).digest("hex") !== entry.sha256) {
+      throw new Error(`Committed legacy backup input is missing or changed (${entry.name}); refusing source retirement.`);
+    }
+  }
+  return expected;
+}
+
+function deriveLegacyCleanupReceipt(legacy, migration, worktreeId) {
+  const expectedBackupParent = path.join(resolveStateDir(), "legacy-backups", worktreeId);
+  if (!legacy || migration.source_dir !== legacy.sourceDir || migration.backup_dir !== expectedBackupParent) {
+    throw new Error("Committed legacy migration paths do not identify the current source and backup; refusing source retirement.");
+  }
+  const backupDir = path.join(expectedBackupParent, "state-json-backup");
+  if (!regularDirectoryOrMissing(backupDir) || !regularFileOrMissing(path.join(backupDir, "backup-complete"))) {
+    throw new Error("Prior committed migration has no complete private backup; preserve the remaining source for manual recovery.");
+  }
+  let backupManifest;
+  try { backupManifest = JSON.parse(fs.readFileSync(path.join(backupDir, "manifest.json"), "utf8")); }
+  catch (error) { throw new Error("Prior committed migration backup manifest is corrupt; preserve the remaining source.", { cause: error }); }
+  if (backupManifest.sourceDir !== legacy.sourceDir || !Array.isArray(backupManifest.files)) {
+    throw new Error("Prior committed migration backup does not identify this source directory.");
+  }
+  const seen = new Set();
+  const manifest = backupManifest.files.map((entry) => {
+    if (!entry || typeof entry.name !== "string" || typeof entry.sha256 !== "string" || seen.has(entry.name)) {
+      throw new Error("Prior committed migration backup has ambiguous input names; preserve the remaining source.");
+    }
+    seen.add(entry.name);
+    let relativePath;
+    if (entry.name === LEGACY_STATE_FILE_NAME || entry.name === LEGACY_BROKER_FILE_NAME) {
+      relativePath = entry.name;
+    } else if (/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.json$/.test(entry.name)) {
+      relativePath = `jobs/${entry.name}`;
+    } else {
+      throw new Error(`Prior committed migration backup contains an ambiguous input name (${entry.name}).`);
+    }
+    const backupFile = path.join(backupDir, entry.name);
+    if (!regularFileOrMissing(backupFile) || createHash("sha256").update(fs.readFileSync(backupFile)).digest("hex") !== entry.sha256) {
+      throw new Error(`Prior committed migration backup input is missing or changed (${entry.name}).`);
+    }
+    return { relativePath, sha256: entry.sha256 };
+  }).sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+  const expected = new Map(manifest.map((entry) => [entry.relativePath, entry.sha256]));
+  for (const entry of legacyInputManifest(legacy)) {
+    if (expected.get(entry.relativePath) !== entry.sha256) {
+      throw new Error(`Remaining legacy input changed or was added after migration (${entry.relativePath}); refusing reimport or deletion.`);
+    }
+  }
+  return {
+    worktree_id: worktreeId,
+    source_dir: legacy.sourceDir,
+    backup_dir: expectedBackupParent,
+    manifest_json: JSON.stringify(manifest),
+    committed_at: migration.imported_at
+  };
+}
+
+function cleanupLegacyJson(legacy, receipt, worktreeId) {
   if (!legacy) return;
-  if (legacy.legacyStateFile) fs.rmSync(legacy.legacyStateFile, { force: true });
-  for (const entry of legacy.jobFiles ?? []) fs.rmSync(entry.file, { force: true });
-  if (legacy.brokerFile) fs.rmSync(legacy.brokerFile, { force: true });
+  const expected = verifyLegacyCleanupReceipt(legacy, receipt, worktreeId);
+  for (const file of legacyInputFiles(legacy)) {
+    const relativePath = path.relative(legacy.sourceDir, file).split(path.sep).join("/");
+    const hash = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+    if (expected.get(relativePath) !== hash) throw new Error(`Legacy input changed during cleanup (${relativePath}); refusing deletion.`);
+    fs.rmSync(file);
+  }
 }
 
 function migrateLegacyLogs(destinationJobsDir, legacy) {
@@ -655,6 +777,13 @@ function openStoreDir(stateDir) {
     if (committedVersion !== STATE_VERSION) throw new Error(`State database has no supported committed schema version (${committedVersion}).`);
     if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal") throw new Error("State database is not in WAL mode; refusing to continue.");
     db.exec("CREATE TABLE IF NOT EXISTS log_cleanup_intents (job_id TEXT PRIMARY KEY, path TEXT NOT NULL)");
+    db.exec(`CREATE TABLE IF NOT EXISTS legacy_cleanup_receipts (
+      worktree_id TEXT PRIMARY KEY REFERENCES worktree_migrations(worktree_id),
+      source_dir TEXT NOT NULL,
+      backup_dir TEXT NOT NULL,
+      manifest_json TEXT NOT NULL,
+      committed_at TEXT NOT NULL
+    )`);
     drainLogCleanupIntents(db, stateDir);
     return db;
   } catch (error) {
@@ -665,14 +794,27 @@ function openStoreDir(stateDir) {
 
 function registerCurrentWorktree(db, cwd) {
   const identity = resolveWorktreeIdentity(cwd);
-  const legacy = readLegacyState(legacyStateDirForIdentity(identity));
-  const backupDir = legacy ? path.join(resolveStateDir(), "legacy-backups", identity.worktreeId) : null;
-  if (legacy && backupDir) {
-    backupLegacyState(backupDir, legacy);
-    migrateLegacyLogs(resolveJobsDir(cwd), legacy);
-  }
-  db.exec("BEGIN IMMEDIATE");
+  let legacy = null;
+  let backupDir = null;
   try {
+    db.exec("BEGIN IMMEDIATE");
+    legacy = readLegacyState(legacyStateDirForIdentity(identity));
+    backupDir = legacy ? path.join(resolveStateDir(), "legacy-backups", identity.worktreeId) : null;
+    const existingMigration = db.prepare("SELECT * FROM worktree_migrations WHERE worktree_id=?").get(identity.worktreeId);
+    let receipt = existingMigration ? db.prepare("SELECT * FROM legacy_cleanup_receipts WHERE worktree_id=?").get(identity.worktreeId) : null;
+    if (existingMigration && legacy) {
+      if (!receipt) {
+        receipt = deriveLegacyCleanupReceipt(legacy, existingMigration, identity.worktreeId);
+        db.prepare("INSERT INTO legacy_cleanup_receipts(worktree_id,source_dir,backup_dir,manifest_json,committed_at) VALUES (?,?,?,?,?)")
+          .run(receipt.worktree_id, receipt.source_dir, receipt.backup_dir, receipt.manifest_json, receipt.committed_at);
+      }
+      verifyLegacyCleanupReceipt(legacy, receipt, identity.worktreeId);
+    } else if (!existingMigration && legacy) {
+      assertLegacyJobIdsAvailable(db, legacy);
+      backupLegacyState(backupDir, legacy);
+      migrateLegacyLogs(resolveJobsDir(cwd), legacy);
+    }
+
     const timestamp = nowIso();
     db.prepare(`INSERT OR IGNORE INTO repositories(id,canonical_root,common_dir,common_dir_identity,registered_at)
       VALUES (?,?,?,?,?)`).run(identity.repositoryId, identity.repositoryRoot, identity.commonDir, statIdentity(identity.commonDir), timestamp);
@@ -686,20 +828,38 @@ function registerCurrentWorktree(db, cwd) {
       importLegacyState(db, legacy, identity);
       db.prepare("INSERT OR IGNORE INTO worktree_migrations(worktree_id,source_dir,backup_dir,imported_at) VALUES (?,?,?,?)")
         .run(identity.worktreeId, legacy?.sourceDir ?? null, backupDir, nowIso());
+      if (legacy) {
+        db.prepare("INSERT INTO legacy_cleanup_receipts(worktree_id,source_dir,backup_dir,manifest_json,committed_at) VALUES (?,?,?,?,?)")
+          .run(identity.worktreeId, legacy.sourceDir, backupDir, JSON.stringify(legacyInputManifest(legacy)), nowIso());
+      }
     } else if (legacy && alreadyMigrated.backup_dir !== backupDir) {
       throw new Error(`Legacy state source changed after it was imported for worktree ${identity.worktreeId}.`);
     }
     db.exec("COMMIT");
-    if (legacy && backupDir) {
-      const completion = path.join(backupDir, "state-json-backup", "migration-complete");
-      if (!fs.existsSync(completion)) fs.writeFileSync(completion, `${nowIso()}\n`, { mode: 0o600, flag: "wx" });
-      cleanupLegacyJson(legacy);
-    }
-    return identity;
   } catch (error) {
     try { db.exec("ROLLBACK"); } catch {}
     throw error;
   }
+
+  if (backupDir) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const currentLegacy = readLegacyState(legacyStateDirForIdentity(identity));
+      if (currentLegacy) {
+        const receipt = db.prepare("SELECT * FROM legacy_cleanup_receipts WHERE worktree_id=?").get(identity.worktreeId);
+        if (!receipt) throw new Error(`Committed legacy migration for ${identity.worktreeId} has no cleanup receipt; preserve ${currentLegacy.sourceDir} and resolve manually.`);
+        verifyLegacyCleanupReceipt(currentLegacy, receipt, identity.worktreeId);
+        const completion = path.join(receipt.backup_dir, "state-json-backup", "migration-complete");
+        if (!regularFileOrMissing(completion)) fs.writeFileSync(completion, `${nowIso()}\n`, { mode: 0o600, flag: "wx" });
+        cleanupLegacyJson(currentLegacy, receipt, identity.worktreeId);
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      try { db.exec("ROLLBACK"); } catch {}
+      throw error;
+    }
+  }
+  return identity;
 }
 
 function openInstallationStore() {
@@ -1007,6 +1167,17 @@ function upsertJobInTransaction(db, jobPatch, identity = null) {
   if (existing?.worktreeId && existing.worktreeId !== identity.worktreeId) {
     throw new Error(`Job id ${jobPatch.id} belongs to a different worktree incarnation.`);
   }
+  if (existing) {
+    if (existing.durable || existing.ownerId || ["running", "unknown"].includes(String(existing.status))) {
+      throw new Error(`Job ${jobPatch.id} is claimed or unresolved and cannot be rewritten through upsertJob; use its current owner generation.`);
+    }
+    if (TERMINAL_JOB_STATUSES.has(String(existing.status))) {
+      const displayFields = new Set(["id", "title", "summary", "description"]);
+      if (Object.keys(jobPatch).some((key) => !displayFields.has(key))) {
+        throw new Error(`Job ${jobPatch.id} has a terminal outcome; upsertJob only permits display metadata changes.`);
+      }
+    }
+  }
   if (existing?.ownerId && (jobPatch.ownerId !== existing.ownerId || Number(jobPatch.ownerGeneration) !== Number(existing.ownerGeneration))) {
     throw new Error(`Durable job ${jobPatch.id} must be updated by its current owner generation.`);
   }
@@ -1125,19 +1296,6 @@ function jobGrantMatches(db, job, identity) {
     WHERE session_id=? AND worktree_id=? AND repository_id=? AND revoked_at IS NULL`).get(job.owner_session_id, identity.worktreeId, identity.repositoryId);
   if (!grant || Number(grant.generation) !== Number(job.grant_generation)) return false;
   return !job.writable || grant.permission_profile === "workspace-write";
-}
-
-/** @param {string} cwd @param {string} jobId @param {{ownerId?: string, ownerGeneration?: number}} [owner] */
-export function validateJobGrant(cwd, jobId, { ownerId, ownerGeneration } = {}) {
-  const db = openStore(cwd);
-  const identity = resolveWorktreeIdentity(cwd);
-  try {
-    const row = db.prepare("SELECT * FROM jobs WHERE id=? AND worktree_id=?").get(jobId, identity.worktreeId);
-    if (!row || (ownerId && (row.owner_id !== ownerId || Number(row.owner_generation) !== Number(ownerGeneration)))) return false;
-    return jobGrantMatches(db, row, identity);
-  } finally {
-    db.close();
-  }
 }
 
 function worktreeGrantShape(row) {
@@ -1476,20 +1634,70 @@ export function heartbeatJob(cwd, jobId, { ownerId, ownerGeneration }) {
   const db = openStore(cwd);
   try {
     const worktreeId = resolveWorktreeIdentity(cwd).worktreeId;
-    const result = db.prepare(`UPDATE jobs SET heartbeat_at=? WHERE id=? AND worktree_id=? AND owner_id=? AND owner_generation=? AND status IN ('running','unknown')`).run(Date.now(), jobId, worktreeId, ownerId, ownerGeneration);
+    db.exec("BEGIN IMMEDIATE");
+    markStaleOwnersUnknown(db, "id=? AND worktree_id=?", [jobId, worktreeId]);
+    const result = db.prepare(`UPDATE jobs SET heartbeat_at=? WHERE id=? AND worktree_id=? AND owner_id=? AND owner_generation=? AND status='running' AND owner_detached=0`).run(Date.now(), jobId, worktreeId, ownerId, ownerGeneration);
+    db.exec("COMMIT");
     return result.changes === 1;
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw error;
   } finally {
     db.close();
   }
 }
 
-/** @param {string} cwd @param {string} jobId @param {Record<string, any>} patch @param {{ownerId?: string, ownerGeneration?: number}} owner */
-export function updateJob(cwd, jobId, patch, { ownerId, ownerGeneration } = {}) {
+/** @param {string} cwd @param {string} jobId @param {{ownerId: string, ownerGeneration: number}} owner */
+export function authorizeJobDispatch(cwd, jobId, { ownerId, ownerGeneration }) {
+  const db = openStore(cwd);
+  const identity = resolveWorktreeIdentity(cwd);
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    markStaleOwnersUnknown(db, "id=? AND worktree_id=?", [jobId, identity.worktreeId]);
+    const row = db.prepare("SELECT * FROM jobs WHERE id=? AND worktree_id=?").get(jobId, identity.worktreeId);
+    const job = parseJobRow(row);
+    if (!row) {
+      db.exec("COMMIT");
+      return { authorized: false, reason: "not-found", job: null };
+    }
+    if (row.owner_id !== ownerId || Number(row.owner_generation) !== Number(ownerGeneration)) {
+      db.exec("COMMIT");
+      return { authorized: false, reason: "stale-owner", job };
+    }
+    if (row.status !== "running") {
+      db.exec("COMMIT");
+      return { authorized: false, reason: "not-running", job };
+    }
+    if (row.owner_detached) {
+      db.exec("COMMIT");
+      return { authorized: false, reason: "owner-detached", job };
+    }
+    if (row.cancel_requested_at) {
+      db.exec("COMMIT");
+      return { authorized: false, reason: "cancel-requested", job };
+    }
+    if (!jobGrantMatches(db, row, identity)) {
+      db.exec("COMMIT");
+      return { authorized: false, reason: "stale-grant", job };
+    }
+    db.exec("COMMIT");
+    return { authorized: true, job };
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw error;
+  } finally {
+    db.close();
+  }
+}
+
+/** @param {string} cwd @param {string} jobId @param {Record<string, any>} patch @param {{ownerId?: string, ownerGeneration?: number, authoritativeTerminal?: boolean}} owner */
+export function updateJob(cwd, jobId, patch, { ownerId, ownerGeneration, authoritativeTerminal = false } = {}) {
   const db = openStore(cwd);
   const worktreeId = resolveWorktreeIdentity(cwd).worktreeId;
   const identity = resolveWorktreeIdentity(cwd);
   try {
     db.exec("BEGIN IMMEDIATE");
+    markStaleOwnersUnknown(db, "id=? AND worktree_id=?", [jobId, worktreeId]);
     const row = db.prepare("SELECT * FROM jobs WHERE id = ? AND worktree_id=?").get(jobId, worktreeId);
     if (!row) {
       db.exec("COMMIT");
@@ -1499,45 +1707,47 @@ export function updateJob(cwd, jobId, patch, { ownerId, ownerGeneration } = {}) 
       db.exec("COMMIT");
       return { updated: false, staleOwner: true, job: parseJobRow(row) };
     }
+    if (TERMINAL_JOB_STATUSES.has(String(row.status))) {
+      db.exec("COMMIT");
+      return { updated: false, terminal: true, job: parseJobRow(row) };
+    }
     if (patch.phase === "starting" && !jobGrantMatches(db, row, identity)) {
       db.exec("COMMIT");
       return { updated: false, staleGrant: true, job: parseJobRow(row) };
     }
+    const requestedStatus = typeof patch.status === "string" ? patch.status : null;
+    const terminalUpdate = requestedStatus != null && WORKER_TERMINAL_JOB_STATUSES.has(requestedStatus);
+    if (terminalUpdate && (!authoritativeTerminal || row.owner_id !== ownerId || Number(row.owner_generation) !== Number(ownerGeneration) || !["running", "unknown"].includes(String(row.status)))) {
+      db.exec("COMMIT");
+      return { updated: false, requiresAuthoritativeTerminal: true, job: parseJobRow(row) };
+    }
+    if (row.status === "unknown" && !terminalUpdate) {
+      db.exec("COMMIT");
+      return { updated: false, unknownOutcome: true, job: parseJobRow(row) };
+    }
+    if (requestedStatus != null && !terminalUpdate && requestedStatus !== "running" && requestedStatus !== "unknown") {
+      db.exec("COMMIT");
+      return { updated: false, invalidTransition: true, job: parseJobRow(row) };
+    }
     const existing = parseJobRow(row);
     const next = { ...existing, ...patch, id: jobId, updatedAt: nowIso() };
-    if (row.status === "unknown" && !["completed", "failed", "cancelled", "interrupted"].includes(patch.status)) {
-      next.status = "unknown";
-      next.ownerOutcome = "unknown";
+    if (requestedStatus === "unknown") {
+      Object.assign(next, { ownerDetached: true, ownerDetachedAt: next.updatedAt, ownerOutcome: "unknown" });
+    } else if (terminalUpdate) {
+      Object.assign(next, { ownerDetached: true, ownerDetachedAt: next.updatedAt, ownerOutcome: "terminal", ownerGeneration: Number(row.owner_generation) + 1 });
     }
     const status = next.status ?? row.status;
-    db.prepare("UPDATE jobs SET status=?, updated_at=?, payload_json=?, owner_outcome=?, heartbeat_at=? WHERE id=? AND worktree_id=?").run(status, next.updatedAt, JSON.stringify(next), next.ownerOutcome ?? null, Date.now(), jobId, worktreeId);
+    const update = db.prepare(`UPDATE jobs SET status=?,updated_at=?,payload_json=?,owner_outcome=?,owner_detached=?,owner_detached_at=?,owner_generation=?,heartbeat_at=?
+      WHERE id=? AND worktree_id=? AND owner_id IS ? AND owner_generation=? AND status=?`)
+      .run(status, next.updatedAt, JSON.stringify(next), next.ownerOutcome ?? null, next.ownerDetached ? 1 : 0, next.ownerDetachedAt ?? null,
+        Number(next.ownerGeneration ?? row.owner_generation), terminalUpdate || requestedStatus === "unknown" ? null : Date.now(),
+        jobId, worktreeId, ownerId ?? null, ownerGeneration ?? Number(row.owner_generation), row.status);
+    if (update.changes !== 1) {
+      db.exec("COMMIT");
+      return { updated: false, staleOwner: true, job: parseJobRow(db.prepare("SELECT * FROM jobs WHERE id=? AND worktree_id=?").get(jobId, worktreeId)) };
+    }
     db.exec("COMMIT");
     return { updated: true, staleOwner: false, job: getJobRow(db, jobId, worktreeId) };
-  } catch (error) {
-    try { db.exec("ROLLBACK"); } catch {}
-    throw error;
-  } finally {
-    db.close();
-  }
-}
-
-/** @param {string} cwd @param {string} jobId @param {{ownerId?: string, ownerGeneration?: number, outcome?: string}} owner */
-export function markOwnerDetached(cwd, jobId, { ownerId, ownerGeneration, outcome = "detached" } = {}) {
-  const db = openStore(cwd);
-  const worktreeId = resolveWorktreeIdentity(cwd).worktreeId;
-  try {
-    db.exec("BEGIN IMMEDIATE");
-    const row = db.prepare("SELECT * FROM jobs WHERE id = ? AND worktree_id=?").get(jobId, worktreeId);
-    if (!row || row.owner_id !== ownerId || Number(row.owner_generation) !== Number(ownerGeneration)) {
-      db.exec("COMMIT");
-      return { updated: false, job: parseJobRow(row) };
-    }
-    const nextStatus = outcome === "unknown" ? "unknown" : row.status;
-    const payload = JSON.parse(String(row.payload_json));
-    Object.assign(payload, { status: nextStatus, ownerDetached: true, ownerOutcome: outcome, updatedAt: nowIso() });
-    db.prepare("UPDATE jobs SET status=?, updated_at=?, payload_json=?, owner_detached=1, owner_outcome=? WHERE id=? AND worktree_id=? AND owner_id=? AND owner_generation=?").run(nextStatus, payload.updatedAt, JSON.stringify(payload), outcome, jobId, worktreeId, ownerId, ownerGeneration);
-    db.exec("COMMIT");
-    return { updated: true, job: getJobRow(db, jobId, worktreeId) };
   } catch (error) {
     try { db.exec("ROLLBACK"); } catch {}
     throw error;
@@ -1789,7 +1999,7 @@ export function settleUnknownJob(cwd, jobId, proof = {}) {
       if (proof.confirmAbandon !== true || typeof proof.evidence !== "string" || !proof.evidence.trim()) {
         throw new Error("Explicit abandoned settlement requires confirmAbandon and operator evidence.");
       }
-      if (row.owner_id !== null && !row.owner_detached) throw new Error("An attached worker must be reconciled or detached before abandonment.");
+      if (row.owner_id !== null || Number(row.owner_generation) !== 0) throw new Error("A job with a claimed worker generation cannot be abandoned by operator prose; verify the exact native terminal turn or leave it unresolved.");
       status = "abandoned";
       settlement = { disposition: "abandoned", recordedAt: nowIso(), evidence: proof.evidence.trim().slice(0, 4000) };
     } else {
@@ -1813,12 +2023,18 @@ export function settleUnknownJob(cwd, jobId, proof = {}) {
       status = proof.terminalStatus;
       settlement = { disposition: "native-terminal", evidence, settledAt: nowIso() };
     }
+    if ((proof.disposition === "not-dispatched" || proof.disposition === "abandoned") && Number(row.owner_generation) !== 0) {
+      throw new Error("Ownerless settlement requires proof that no worker generation ever claimed the job.");
+    }
     const payload = JSON.parse(String(row.payload_json));
-    Object.assign(payload, { status, phase: status, ownerOutcome: settlement.disposition, settledAt: nowIso(), settlement });
+    const revokedGeneration = Number(row.owner_generation) + 1;
+    Object.assign(payload, { status, phase: status, ownerOutcome: settlement.disposition, settledAt: nowIso(), settlement, ownerDetached: true, ownerDetachedAt: nowIso(), ownerGeneration: revokedGeneration });
     if (Object.hasOwn(proof, "result") && proof.result != null) payload.result = proof.result;
     const timestamp = nowIso();
-    db.prepare("UPDATE jobs SET status=?,updated_at=?,payload_json=?,owner_outcome=? WHERE id=? AND status='unknown'")
-      .run(status, timestamp, JSON.stringify(payload), settlement.disposition, jobId);
+    const update = db.prepare(`UPDATE jobs SET status=?,updated_at=?,payload_json=?,owner_outcome=?,owner_generation=?,owner_detached=1,owner_detached_at=?,heartbeat_at=NULL
+      WHERE id=? AND status='unknown' AND owner_id IS ? AND owner_generation=? AND owner_detached=?`)
+      .run(status, timestamp, JSON.stringify(payload), settlement.disposition, revokedGeneration, timestamp, jobId, row.owner_id ?? null, Number(row.owner_generation), row.owner_detached ? 1 : 0);
+    if (update.changes !== 1) throw new Error("Unknown job changed during settlement; re-read it before retrying.");
     const settled = parseJobRow(db.prepare("SELECT * FROM jobs WHERE id=?").get(jobId));
     db.exec("COMMIT");
     return { settled: true, job: settled };

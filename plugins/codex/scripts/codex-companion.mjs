@@ -30,6 +30,7 @@ import { binaryAvailable, runCommandChecked } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   admitJob,
+  authorizeJobDispatch,
   generateJobId,
   getJob,
   grantWorktree,
@@ -39,8 +40,7 @@ import {
   getConfig,
   listJobs,
   setConfig,
-  upsertJob,
-  validateJobGrant
+  upsertJob
 } from "./lib/state.mjs";
 import {
   buildSingleJobSnapshot,
@@ -366,6 +366,15 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   return findLatestTaskThread(workspaceRoot);
 }
 
+function verifyJobDispatch(workspaceRoot, { jobId, ownerContext }) {
+  const { authorized, reason } = authorizeJobDispatch(workspaceRoot, jobId, ownerContext);
+  if (authorized) return;
+  if (reason === "cancel-requested") {
+    throw Object.assign(new Error("Cancelled before native turn start."), { executionCancelled: true });
+  }
+  throw new Error("The current job owner or worktree grant no longer permits native execution.");
+}
+
 async function executeReviewRun(request) {
   ensureCodexAvailable(request.cwd);
   ensureGitRepository(request.cwd);
@@ -382,6 +391,7 @@ async function executeReviewRun(request) {
       target: reviewTarget,
       model: request.model,
       durable: true,
+      beforeTurnStart: () => verifyJobDispatch(request.cwd, request),
       onProgress: request.onProgress
     });
     const payload = {
@@ -428,6 +438,7 @@ async function executeReviewRun(request) {
     durable: true,
     expectedWorkspace: context.repoRoot,
     outputSchema: readOutputSchema(REVIEW_SCHEMA),
+    beforeTurnStart: () => verifyJobDispatch(context.repoRoot, request),
     onProgress: request.onProgress
   });
   const parsed = parseStructuredOutput(result.finalMessage, {
@@ -520,20 +531,7 @@ async function executeTaskRun(request) {
     durable: true,
     requireBroker: Boolean(request.delegated),
     expectedWorkspace: workspaceRoot,
-    beforeTurnStart: request.jobId ? () => {
-      const current = getJob(workspaceRoot, request.jobId);
-      if (!current) throw new Error("The admitted worktree incarnation is no longer available.");
-      if (request.delegated && (!current.ownerId || !validateJobGrant(workspaceRoot, request.jobId, {
-        ownerId: current.ownerId, ownerGeneration: current.ownerGeneration
-      }))) {
-        throw new Error("The admitted worktree grant no longer permits this execution.");
-      }
-      if (current.cancelRequestedAt) {
-        const error = new Error("Cancelled before native turn start.");
-        error.executionCancelled = true;
-        throw error;
-      }
-    } : undefined,
+    beforeTurnStart: () => verifyJobDispatch(workspaceRoot, request),
     threadName: resumeThreadId ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });
 
@@ -624,16 +622,12 @@ function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summ
   });
 }
 
-function createTrackedProgress(job, options = {}) {
-  const logFile = options.logFile ?? createJobLogFile(job.workspaceRoot, job.id, job.title);
-  return {
+function createTrackedProgress(job, { logFile, stderr, ownerContext }) {
+  return createProgressReporter({
+    stderr,
     logFile,
-    progress: createProgressReporter({
-      stderr: Boolean(options.stderr),
-      logFile,
-      onEvent: createJobProgressUpdater(job.workspaceRoot, job.id)
-    })
-  };
+    onEvent: createJobProgressUpdater(job.workspaceRoot, job.id, { ownerContext })
+  });
 }
 
 function buildTaskJob(workspaceRoot, taskMetadata, write) {
@@ -704,11 +698,11 @@ function requireTaskRequest(prompt, resumeLast) {
 
 async function runForegroundCommand(job, runner, options = {}) {
   upsertJob(job.workspaceRoot, { ...job, status: "queued", phase: "queued" });
-  const { logFile, progress } = createTrackedProgress(job, {
-    logFile: options.logFile,
-    stderr: !options.json
-  });
-  const execution = await runTrackedJob(job, () => runner(progress), { logFile });
+  const logFile = options.logFile ?? createJobLogFile(job.workspaceRoot, job.id, job.title);
+  const execution = await runTrackedJob(job, (ownerContext) => {
+    const progress = createTrackedProgress(job, { logFile, stderr: !options.json, ownerContext });
+    return runner(progress, ownerContext);
+  }, { logFile });
   outputResult(options.json ? execution.payload : execution.rendered, options.json);
   if (execution.exitStatus !== 0) {
     process.exitCode = execution.exitStatus;
@@ -736,7 +730,7 @@ function launchAdmittedTask(job) {
 function enqueueBackgroundTask(job, request) {
   const queuedRecord = { ...job, status: "queued", phase: "queued", request };
   upsertJob(job.workspaceRoot, queuedRecord);
-  const { logFile } = createTrackedProgress(job);
+  const logFile = createJobLogFile(job.workspaceRoot, job.id, job.title);
   appendLogLine(logFile, "Queued for background execution.");
   launchAdmittedTask(queuedRecord);
 
@@ -817,9 +811,11 @@ async function handleReviewCommand(argv, config) {
   });
   await runForegroundCommand(
     job,
-    (progress) =>
+    (progress, ownerContext) =>
       executeReviewRun({
         cwd,
+        jobId: job.id,
+        ownerContext,
         base: options.base,
         scope: options.scope,
         model: options.model,
@@ -890,7 +886,7 @@ async function handleTask(argv) {
   const job = { ...buildTaskJob(workspaceRoot, taskMetadata, write), taskKey };
   await runForegroundCommand(
     job,
-    (progress) =>
+    (progress, ownerContext) =>
       executeTaskRun({
         cwd,
         model,
@@ -899,6 +895,7 @@ async function handleTask(argv) {
         write,
         resumeLast,
         jobId: job.id,
+        ownerContext,
         onProgress: progress
       }),
     { json: options.json }
@@ -939,30 +936,15 @@ async function handleTaskWorker(argv) {
     throw new Error(`Stored job ${options["job-id"]} is missing its task request payload.`);
   }
 
-  const { logFile, progress } = createTrackedProgress(
-    {
-      ...storedJob,
-      workspaceRoot
-    },
-    {
-      logFile: storedJob.logFile ?? null
-    }
-  );
-  await runTrackedJob(
-    {
-      ...storedJob,
-      workspaceRoot,
-      logFile
-    },
-    () =>
-      executeTaskRun({
-        ...request,
-        jobId: storedJob.id,
-        sourceCut: storedJob.sourceCut,
-        onProgress: progress
-      }),
-    { logFile }
-  );
+  const job = { ...storedJob, workspaceRoot };
+  const logFile = job.logFile ?? createJobLogFile(workspaceRoot, job.id, job.title);
+  await runTrackedJob(job, (ownerContext) => executeTaskRun({
+    ...request,
+    jobId: job.id,
+    ownerContext,
+    sourceCut: job.sourceCut,
+    onProgress: createTrackedProgress(job, { logFile, ownerContext })
+  }), { logFile });
 }
 
 async function handleStatus(argv) {

@@ -612,11 +612,19 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     applyTurnNotification(state, message);
   };
   activeClient.setNotificationHandler(handleNotification);
+  const dispatch = () => {
+    try {
+      options.beforeTurnStart?.({ threadId });
+    } catch (error) {
+      throw Object.assign(error, { requestNotSent: true });
+    }
+    return startRequest(activeClient);
+  };
 
   try {
     let response;
     try {
-      response = await startRequest(activeClient);
+      response = await dispatch();
     } catch (error) {
       if (options.allowDirectRetry !== false && activeClient.transport === "broker" && error?.rpcCode === BROKER_BUSY_RPC_CODE) {
         await activeClient.close().catch(() => {});
@@ -624,7 +632,7 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
         activeClient = directClient;
         previousHandler = activeClient.notificationHandler;
         activeClient.setNotificationHandler(handleNotification);
-        response = await startRequest(activeClient);
+        response = await dispatch();
       } else {
         throw error;
       }
@@ -1218,6 +1226,7 @@ export async function runAppServerReview(cwd, options = {}) {
         onProgress: options.onProgress,
         durable,
         allowDirectRetry: !options.requireBroker,
+        beforeTurnStart: options.beforeTurnStart,
         onResponse(response, state) {
           if (response.reviewThreadId) {
             state.threadIds.add(response.reviewThreadId);
@@ -1245,8 +1254,8 @@ export async function runAppServerReview(cwd, options = {}) {
 }
 
 /**
- * Read persisted native history to prove one exact terminal turn after its worker is gone.
- * The caller owns dead-worker and unknown-job fencing; this function never starts or resumes work.
+ * Read persisted native history for one exact terminal turn.
+ * The caller owns unknown-job fencing. This function never starts or resumes work.
  */
 /** @param {string} cwd @param {{threadId?: string, turnId?: string, env?: NodeJS.ProcessEnv}} options */
 export async function readNativeTerminalTurn(cwd, { threadId, turnId, env = process.env } = {}) {
@@ -1403,8 +1412,6 @@ export async function runAppServerTurn(cwd, options = {}) {
       throw new Error("A prompt is required for this Codex run.");
     }
 
-    await options.beforeTurnStart?.({ threadId });
-
     const turnState = await captureTurn(
       client,
       threadId,
@@ -1416,7 +1423,12 @@ export async function runAppServerTurn(cwd, options = {}) {
           effort: options.effort ?? null,
           outputSchema: options.outputSchema ?? null
         }),
-      { onProgress: options.onProgress, durable, allowDirectRetry: !options.requireBroker }
+      {
+        onProgress: options.onProgress,
+        durable,
+        allowDirectRetry: !options.requireBroker,
+        beforeTurnStart: options.beforeTurnStart
+      }
     );
 
     return {

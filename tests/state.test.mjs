@@ -15,6 +15,7 @@ import {
   admitJob,
   abandonBrokerStartup,
   attachSession,
+  authorizeJobDispatch,
   beginBrokerStartup,
   beginJobOperation,
   claimJob,
@@ -34,7 +35,6 @@ import {
   getSessionOwner,
   heartbeatJob,
   listJobs,
-  markOwnerDetached,
   requestJobCancel,
   resolveJobsDir,
   resolveStateDir,
@@ -280,6 +280,94 @@ test("migration rejects active orphan job records and recovers an empty database
     assert.deepEqual(listJobs(workspace), []);
     assert.equal(fs.existsSync(path.join(partialBackup, "partial")), false);
     assert.equal(fs.existsSync(path.join(partialBackup, "backup-complete")), true);
+  } finally {
+    cleanup();
+  }
+});
+
+test("concurrent first accesses serialize legacy import and cleanup", async () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    const stateDir = legacyStateDir(workspace);
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(stateDir, "state.json"), JSON.stringify({
+      config: {}, jobs: [{ id: "concurrent-migration-job", status: "completed", result: "single import" }]
+    }));
+    const source = childApiScript(`const jobs = store.listJobs(process.argv[1]); process.stdout.write(JSON.stringify(jobs.map((job) => job.id)));`);
+    const [left, right] = await Promise.all([
+      runNodeScript(source, [workspace]),
+      runNodeScript(source, [workspace])
+    ]);
+    assert.equal(left.code, 0, left.stderr);
+    assert.equal(right.code, 0, right.stderr);
+    assert.deepEqual(JSON.parse(left.stdout), ["concurrent-migration-job"]);
+    assert.deepEqual(JSON.parse(right.stdout), ["concurrent-migration-job"]);
+    assert.equal(fs.existsSync(path.join(stateDir, "state.json")), false);
+    const db = new DatabaseSync(resolveStateFile(workspace));
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM jobs WHERE id='concurrent-migration-job'").get().count, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM worktree_migrations").get().count, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM legacy_cleanup_receipts").get().count, 1);
+    db.close();
+  } finally {
+    cleanup();
+  }
+});
+
+test("committed legacy migration resumes verified subset cleanup after process loss", async () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    const stateDir = legacyStateDir(workspace);
+    const jobsDir = path.join(stateDir, "jobs");
+    fs.mkdirSync(jobsDir, { recursive: true });
+    const indexFile = path.join(stateDir, "state.json");
+    const jobFile = path.join(jobsDir, "crash-cleanup-job.json");
+    fs.writeFileSync(indexFile, JSON.stringify({ config: {}, jobs: [{ id: "crash-cleanup-job", status: "completed", result: "retained" }] }));
+    fs.writeFileSync(jobFile, JSON.stringify({ id: "crash-cleanup-job", status: "completed", result: "retained" }));
+    const source = `import fs from "node:fs"; import path from "node:path"; const original=fs.rmSync; fs.rmSync=function(target,...args){const result=original(target,...args);if(path.resolve(target)===path.resolve(process.argv[2]))process.exit(73);return result}; const store=await import(${JSON.stringify(pathToFileURL(modulePath).href)}); store.listJobs(process.argv[1]);`;
+    const crashed = await runNodeScript(source, [workspace, indexFile]);
+    assert.equal(crashed.code, 73, crashed.stderr);
+    assert.equal(fs.existsSync(indexFile), false);
+    assert.equal(fs.existsSync(jobFile), true);
+
+    assert.equal(getJob(workspace, "crash-cleanup-job").result, "retained");
+    assert.equal(fs.existsSync(jobFile), false);
+    const db = new DatabaseSync(resolveStateFile(workspace));
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM jobs WHERE id='crash-cleanup-job'").get().count, 1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM worktree_migrations").get().count, 1);
+    assert.equal(fs.existsSync(path.join(resolveStateDir(workspace), "legacy-backups", getWorktreeIdentity(workspace).worktreeId, "state-json-backup", "migration-complete")), true);
+    db.close();
+  } finally {
+    cleanup();
+  }
+});
+
+test("prior committed migration derives a missing cleanup receipt from its verified backup", async () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    const stateDir = legacyStateDir(workspace);
+    const jobsDir = path.join(stateDir, "jobs");
+    fs.mkdirSync(jobsDir, { recursive: true });
+    const indexFile = path.join(stateDir, "state.json");
+    const jobFile = path.join(jobsDir, "prior-receipt-job.json");
+    fs.writeFileSync(indexFile, JSON.stringify({ config: {}, jobs: [{ id: "prior-receipt-job", status: "completed", result: "retained" }] }));
+    fs.writeFileSync(jobFile, JSON.stringify({ id: "prior-receipt-job", status: "completed", result: "retained" }));
+    const source = `import fs from "node:fs"; import path from "node:path"; const original=fs.rmSync; fs.rmSync=function(target,...args){const result=original(target,...args);if(path.resolve(target)===path.resolve(process.argv[2]))process.exit(73);return result}; const store=await import(${JSON.stringify(pathToFileURL(modulePath).href)}); store.listJobs(process.argv[1]);`;
+    const crashed = await runNodeScript(source, [workspace, indexFile]);
+    assert.equal(crashed.code, 73, crashed.stderr);
+    const db = new DatabaseSync(resolveStateFile(workspace));
+    db.prepare("DELETE FROM legacy_cleanup_receipts WHERE worktree_id=?").run(getWorktreeIdentity(workspace).worktreeId);
+    db.close();
+    assert.equal(fs.existsSync(indexFile), false);
+    assert.equal(fs.existsSync(jobFile), true);
+
+    assert.equal(getJob(workspace, "prior-receipt-job").result, "retained");
+    assert.equal(fs.existsSync(jobFile), false);
+    const recovered = new DatabaseSync(resolveStateFile(workspace));
+    assert.equal(recovered.prepare("SELECT COUNT(*) AS count FROM legacy_cleanup_receipts WHERE worktree_id=?").get(getWorktreeIdentity(workspace).worktreeId).count, 1);
+    recovered.close();
   } finally {
     cleanup();
   }
@@ -538,15 +626,18 @@ test("writer admission is fenced across linked worktrees while read-only work re
     secondMainWriter.job.write = true;
     assert.equal(admitJob(workspace, secondMainWriter).activeKey, true);
 
-    upsertJob(workspace, { id: "writer-main", status: "completed", write: true, taskKey: "shared-write" });
-    upsertJob(linked, { id: "writer-sibling-other-task", status: "completed", write: true, taskKey: "other-write" });
-    upsertJob(workspace, { id: "manual-writer", status: "running", write: true });
+    const mainWriterClaim = claimJob(workspace, "writer-main", "writer-main-cleanup");
+    updateJob(workspace, "writer-main", { status: "completed" }, { ownerId: "writer-main-cleanup", ownerGeneration: mainWriterClaim.ownerGeneration, authoritativeTerminal: true });
+    const siblingWriterClaim = claimJob(linked, "writer-sibling-other-task", "writer-sibling-cleanup");
+    updateJob(linked, "writer-sibling-other-task", { status: "completed" }, { ownerId: "writer-sibling-cleanup", ownerGeneration: siblingWriterClaim.ownerGeneration, authoritativeTerminal: true });
+    upsertJob(workspace, { id: "manual-writer", status: "queued", write: true });
     const managedBesideManual = admission(linked, { id: "writer-next", requestId: "writer-next-request", taskKey: "next-write" });
     managedBesideManual.job.write = true;
     const manualFence = admitJob(linked, managedBesideManual);
     assert.equal(manualFence.created, false);
     assert.equal(manualFence.activeKey, true);
-    upsertJob(workspace, { id: "manual-writer", status: "completed", write: true });
+    const manualWriterClaim = claimJob(workspace, "manual-writer", "manual-writer-cleanup");
+    updateJob(workspace, "manual-writer", { status: "completed" }, { ownerId: "manual-writer-cleanup", ownerGeneration: manualWriterClaim.ownerGeneration, authoritativeTerminal: true });
     assert.equal(admitJob(linked, managedBesideManual).created, true);
   } finally {
     if (workspace) run("git", ["worktree", "remove", "--force", linked], { cwd: workspace });
@@ -573,7 +664,7 @@ test("multiprocess worker claim has one owner and stale generations cannot overw
     const owner = claims[0].claimed ? "worker-a" : "worker-b";
     const generation = claims[0].claimed ? claims[0].generation : claims[1].generation;
     assert.equal(updateJob(workspace, "job-1", { phase: "late" }, { ownerId: "stale-worker", ownerGeneration: generation }).staleOwner, true);
-    assert.equal(updateJob(workspace, "job-1", { status: "completed", threadId: "thread-1", turnId: "turn-1" }, { ownerId: owner, ownerGeneration: generation }).job.status, "completed");
+    assert.equal(updateJob(workspace, "job-1", { status: "completed", threadId: "thread-1", turnId: "turn-1" }, { ownerId: owner, ownerGeneration: generation, authoritativeTerminal: true }).job.status, "completed");
   } finally {
     cleanup();
   }
@@ -586,7 +677,7 @@ test("manual session-tagged rows claim without grants while managed rows enforce
     upsertJob(workspace, { id: "manual-session-job", status: "queued", sessionId: "native-session", write: true });
     const manualClaim = claimJob(workspace, "manual-session-job", "manual-worker");
     assert.equal(manualClaim.claimed, true);
-    updateJob(workspace, "manual-session-job", { status: "completed" }, { ownerId: "manual-worker", ownerGeneration: manualClaim.ownerGeneration });
+    updateJob(workspace, "manual-session-job", { status: "completed" }, { ownerId: "manual-worker", ownerGeneration: manualClaim.ownerGeneration, authoritativeTerminal: true });
 
     const sessionId = "managed-session";
     const owner = attachSession(workspace, sessionId);
@@ -629,9 +720,44 @@ test("expired owner heartbeat latches unknown without replay, but same generatio
     assert.equal(getJob(workspace, "job-1").status, "unknown");
     assert.equal(getJob(workspace, "job-1").ownerOutcome, "unknown");
     assert.equal(claimJob(workspace, "job-1", "replacement").claimed, false);
-    const settled = updateJob(workspace, "job-1", { status: "completed", threadId: "thread-1", turnId: "turn-1", result: "fixture" }, { ownerId: "worker-incarnation", ownerGeneration: claim.ownerGeneration });
+    const settled = updateJob(workspace, "job-1", { status: "completed", threadId: "thread-1", turnId: "turn-1", result: "fixture" }, { ownerId: "worker-incarnation", ownerGeneration: claim.ownerGeneration, authoritativeTerminal: true });
     assert.equal(settled.job.status, "completed");
     assert.equal(settled.job.threadId, "thread-1");
+  } finally {
+    cleanup();
+  }
+});
+
+test("dispatch authorization rejects stale or detached execution and terminal update revokes its generation", () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    upsertJob(workspace, { id: "dispatch-fence-job", status: "queued", sessionId: "manual-native-session" });
+    const claim = claimJob(workspace, "dispatch-fence-job", "dispatch-worker");
+    assert.equal(authorizeJobDispatch(workspace, "dispatch-fence-job", { ownerId: "dispatch-worker", ownerGeneration: claim.ownerGeneration }).authorized, true);
+    assert.equal(updateJob(workspace, "dispatch-fence-job", { status: "completed" }, { ownerId: "dispatch-worker", ownerGeneration: claim.ownerGeneration }).requiresAuthoritativeTerminal, true);
+
+    const db = new DatabaseSync(resolveStateFile(workspace));
+    db.prepare("UPDATE jobs SET heartbeat_at=? WHERE id=?").run(Date.now() - 31_000, "dispatch-fence-job");
+    db.close();
+    const staleProgress = updateJob(workspace, "dispatch-fence-job", { phase: "thread-ready" }, { ownerId: "dispatch-worker", ownerGeneration: claim.ownerGeneration });
+    assert.equal(staleProgress.updated, false);
+    assert.equal(staleProgress.unknownOutcome, true);
+    assert.equal(staleProgress.job.status, "unknown");
+    assert.equal(authorizeJobDispatch(workspace, "dispatch-fence-job", { ownerId: "dispatch-worker", ownerGeneration: claim.ownerGeneration }).authorized, false);
+    assert.equal(heartbeatJob(workspace, "dispatch-fence-job", { ownerId: "dispatch-worker", ownerGeneration: claim.ownerGeneration }), false);
+
+    const terminal = updateJob(workspace, "dispatch-fence-job", {
+      status: "completed", terminalStatus: "completed", threadId: "thread-bound", turnId: "turn-bound", result: "authoritative result"
+    }, { ownerId: "dispatch-worker", ownerGeneration: claim.ownerGeneration, authoritativeTerminal: true });
+    assert.equal(terminal.updated, true);
+    assert.equal(terminal.job.status, "completed");
+    assert.equal(terminal.job.ownerGeneration, claim.ownerGeneration + 1);
+    assert.equal(terminal.job.ownerDetached, true);
+    assert.equal(heartbeatJob(workspace, "dispatch-fence-job", { ownerId: "dispatch-worker", ownerGeneration: claim.ownerGeneration }), false);
+    assert.equal(updateJob(workspace, "dispatch-fence-job", { phase: "late-progress" }, { ownerId: "dispatch-worker", ownerGeneration: claim.ownerGeneration }).staleOwner, true);
+    assert.equal(getJob(workspace, "dispatch-fence-job").result, "authoritative result");
+    assert.throws(() => upsertJob(workspace, { id: "dispatch-fence-job", result: "rewritten" }), /cannot be rewritten through upsertJob/);
   } finally {
     cleanup();
   }
@@ -648,6 +774,7 @@ test("unknown settlement requires exact native terminal evidence or proves no wo
     db.prepare("UPDATE jobs SET heartbeat_at=? WHERE id=?").run(Date.now() - 31_000, "job-1");
     db.close();
     assert.equal(getJob(workspace, "job-1").status, "unknown");
+    assert.throws(() => settleUnknownJob(workspace, "job-1", { disposition: "abandoned", confirmAbandon: true, evidence: "the worker is probably gone" }), /cannot be abandoned by operator prose/);
 
     const observedAt = new Date().toISOString();
     const canonicalWorkspace = getWorktreeIdentity(workspace).workspaceRoot;
@@ -664,6 +791,9 @@ test("unknown settlement requires exact native terminal evidence or proves no wo
     assert.equal(settled.settled, true);
     assert.equal(settled.job.status, "completed");
     assert.equal(settled.job.settlement.disposition, "native-terminal");
+    assert.equal(settled.job.ownerGeneration, claim.ownerGeneration + 1);
+    assert.equal(heartbeatJob(workspace, "job-1", { ownerId: "dead-worker-incarnation", ownerGeneration: claim.ownerGeneration }), false);
+    assert.equal(updateJob(workspace, "job-1", { phase: "late-after-settlement" }, { ownerId: "dead-worker-incarnation", ownerGeneration: claim.ownerGeneration }).staleOwner, true);
 
     const noDispatch = admission(workspace, { id: "queued-dead", requestId: "queued-dead-request", taskKey: "queued-dead-task" });
     admitJob(workspace, noDispatch);
@@ -673,6 +803,14 @@ test("unknown settlement requires exact native terminal evidence or proves no wo
     const abandoned = settleUnknownJob(workspace, "queued-dead", { disposition: "not-dispatched" });
     assert.equal(abandoned.job.status, "abandoned");
     assert.equal(abandoned.job.settlement.evidence, "SQLite proves no worker generation claimed the job.");
+
+    const claimedButOwnerless = admission(workspace, { id: "claimed-ownerless", requestId: "claimed-ownerless-request", taskKey: "claimed-ownerless-task" });
+    admitJob(workspace, claimedButOwnerless);
+    const claimed = claimJob(workspace, "claimed-ownerless", "claimed-ownerless-worker");
+    const brokenOwnerDb = new DatabaseSync(resolveStateFile(workspace));
+    brokenOwnerDb.prepare("UPDATE jobs SET status='unknown',owner_id=NULL,owner_detached=1 WHERE id=?").run("claimed-ownerless");
+    brokenOwnerDb.close();
+    assert.throws(() => settleUnknownJob(workspace, "claimed-ownerless", { disposition: "not-dispatched" }), /Ownerless settlement requires proof/);
   } finally {
     cleanup();
   }
@@ -701,7 +839,7 @@ test("queued cancellation races atomically with claims; running cancel remains a
     assert.equal(runningCancel.job.status, "running");
     assert.ok(runningCancel.job.cancelRequestedAt);
     assert.equal(requestJobCancel(workspace, "job-2", "cancel-other").started, false);
-    updateJob(workspace, "job-2", { status: "cancelled" }, { ownerId: "worker-running", ownerGeneration: claim.ownerGeneration });
+    updateJob(workspace, "job-2", { status: "cancelled" }, { ownerId: "worker-running", ownerGeneration: claim.ownerGeneration, authoritativeTerminal: true });
   } finally {
     cleanup();
   }
@@ -727,7 +865,7 @@ test("native operations and session ownership are idempotent and generation fenc
     assert.throws(() => beginJobOperation(workspace, "job-1", "operation-1", "steer", "prompt-B"), /reused for a different action/);
     assert.equal(completeJobOperation(workspace, "job-1", "operation-1", { accepted: true }).completed, true);
     assert.equal(completeJobOperation(workspace, "job-1", "operation-1", { accepted: true }).operation.status, "completed");
-    updateJob(workspace, "job-1", { status: "completed" }, { ownerId: "worker-1", ownerGeneration: claim.ownerGeneration });
+    updateJob(workspace, "job-1", { status: "completed" }, { ownerId: "worker-1", ownerGeneration: claim.ownerGeneration, authoritativeTerminal: true });
     assert.equal(beginJobOperation(workspace, "job-1", "operation-1", "steer", "prompt-A").operation.status, "completed");
 
     assert.equal(detachSession(workspace, "session-1").detachedJobs, 1);
@@ -791,11 +929,11 @@ test("coordinator discovery is grant scoped, paginated, and promotes stale exact
 
     admit("coordinator-unread", "task-unread");
     const unreadClaim = claimJob(workspace, "coordinator-unread", "unread-worker");
-    updateJob(workspace, "coordinator-unread", { status: "completed", result: "synthetic" }, { ownerId: "unread-worker", ownerGeneration: unreadClaim.ownerGeneration });
+    updateJob(workspace, "coordinator-unread", { status: "completed", result: "synthetic" }, { ownerId: "unread-worker", ownerGeneration: unreadClaim.ownerGeneration, authoritativeTerminal: true });
 
     admit("coordinator-acked", "task-acked");
     const ackedClaim = claimJob(workspace, "coordinator-acked", "acked-worker");
-    updateJob(workspace, "coordinator-acked", { status: "completed", result: "synthetic" }, { ownerId: "acked-worker", ownerGeneration: ackedClaim.ownerGeneration });
+    updateJob(workspace, "coordinator-acked", { status: "completed", result: "synthetic" }, { ownerId: "acked-worker", ownerGeneration: ackedClaim.ownerGeneration, authoritativeTerminal: true });
     assert.equal(acknowledgeCoordinatorJob(sessionId, "coordinator-acked").acknowledged, true);
 
     assert.equal(getCoordinatorJob(sessionId, "coordinator-unknown").status, "unknown");
@@ -937,7 +1075,7 @@ test("unacknowledged and unknown work is retained; admission refuses when safe r
       admitJob(workspace, taskAdmission);
       if (index === 0) {
         const claim = claimJob(workspace, "job-0", "worker-0");
-        markOwnerDetached(workspace, "job-0", { ownerId: "worker-0", ownerGeneration: claim.ownerGeneration, outcome: "unknown" });
+        updateJob(workspace, "job-0", { status: "unknown" }, { ownerId: "worker-0", ownerGeneration: claim.ownerGeneration });
         acknowledgeJob(workspace, "job-0", { requestId: "request-0" });
       }
     }
@@ -975,7 +1113,7 @@ test("retention deletes only validated eligible job logs and preserves protected
     fs.writeFileSync(unackedLog, "unacknowledged\n", { mode: 0o600 });
     admitJob(workspace, admission(workspace, { id: "protected-unacked", requestId: "request-protected-unacked", taskKey: "task-protected-unacked" }));
     const unackedClaim = claimJob(workspace, "protected-unacked", "worker-protected-unacked");
-    updateJob(workspace, "protected-unacked", { status: "completed", logFile: unackedLog }, { ownerId: "worker-protected-unacked", ownerGeneration: unackedClaim.ownerGeneration });
+    updateJob(workspace, "protected-unacked", { status: "completed", logFile: unackedLog }, { ownerId: "worker-protected-unacked", ownerGeneration: unackedClaim.ownerGeneration, authoritativeTerminal: true });
     const externalLog = path.join(workspace, "external.log");
     fs.writeFileSync(externalLog, "outside store\n");
     upsertJob(workspace, { id: "external-log", status: "completed", updatedAt: "2000-01-01T00:00:00.000Z", logFile: externalLog });
@@ -1038,8 +1176,8 @@ test("tracked execution persists exact progress and bounded output without stale
     assert.ok(fs.statSync(logFile).size <= MAX_JOB_LOG_BYTES);
     assert.match(fs.readFileSync(logFile, "utf8"), /log truncated/);
 
-    const progress = createJobProgressUpdater(workspace, job.id);
-    const execution = await runTrackedJob(job, async () => {
+    const execution = await runTrackedJob(job, async (ownerContext) => {
+      const progress = createJobProgressUpdater(workspace, job.id, { ownerContext });
       progress({ phase: "running", threadId: "native-thread", turnId: "native-turn" });
       requestJobCancel(workspace, job.id, "cancel-progress");
       return {

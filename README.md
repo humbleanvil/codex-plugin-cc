@@ -304,17 +304,22 @@ permissions and Codex's native sandbox govern access outside the bridge.
   An ambiguous outcome stays unknown. The local companion's
   `reconcile-job --cwd <path> --job-id <id>` provides the same check for manual jobs.
 
-For irrecoverable work, a local operator can use `abandon-unknown --job-id <id>
---evidence <description> --confirm-abandon` after independently checking that
-releasing the reservation is safe. Abandonment records the operator's
-disposition and preserves the original identifiers and evidence. It does not
-report a successful execution.
+A claimed run holds its reservation until the captured worker records a
+definitive outcome or reconciliation finds the exact terminal native turn.
+A heartbeat timeout only marks the run unknown. A local operator can use
+`abandon-unknown --job-id <id> --evidence <description> --confirm-abandon`
+for an unknown job that the store proves no worker ever claimed.
+Abandonment records the operator's disposition and retains the original
+identifiers and evidence.
 
 ### Upgrade and rollback
 
 Close old sessions, finish or explicitly cancel old background jobs, and stop
 old brokers before opening the new plugin. The bridge imports quiescent
 upstream JSON into the registered worktree's rows and keeps a local backup.
+If cleanup is interrupted after the import commits, the next access verifies
+the surviving source files against the committed backup and resumes cleanup.
+Keep any changed or newly discovered files for manual inspection.
 An isolated profile searches its own legacy layout. To import from a separate
 legacy location into that profile, explicitly set `CODEX_COMPANION_LEGACY_STATE_DIR`
 to the old state root during registration.
