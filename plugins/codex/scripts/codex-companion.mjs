@@ -18,6 +18,7 @@ import {
     importExternalAgentSession,
     interruptAppServerTurn,
     parseStructuredOutput,
+    readNativeTerminalTurn,
     readOutputSchema,
     runAppServerReview,
     runAppServerTurn
@@ -31,12 +32,15 @@ import {
   admitJob,
   generateJobId,
   getJob,
+  grantWorktree,
+  settleUnknownJob,
   requestJobCancel,
   completeJobOperation,
   getConfig,
   listJobs,
   setConfig,
-  upsertJob
+  upsertJob,
+  validateJobGrant
 } from "./lib/state.mjs";
 import {
   buildSingleJobSnapshot,
@@ -83,11 +87,14 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--task-key <id>] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
-      "  node scripts/codex-companion.mjs cancel [job-id] [--json]"
+      "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
+      "  node scripts/codex-companion.mjs grant-worktree --cwd <path> --session <id> --profile <read-only|workspace-write> --json",
+      "  node scripts/codex-companion.mjs reconcile-job --cwd <path> --job-id <id> --json",
+      "  node scripts/codex-companion.mjs abandon-unknown --job-id <id> --evidence <description> --confirm-abandon --json"
     ].join("\n")
   );
 }
@@ -374,6 +381,7 @@ async function executeReviewRun(request) {
     const result = await runAppServerReview(request.cwd, {
       target: reviewTarget,
       model: request.model,
+      durable: true,
       onProgress: request.onProgress
     });
     const payload = {
@@ -399,6 +407,7 @@ async function executeReviewRun(request) {
 
     return {
       exitStatus: result.status,
+      terminalStatus: result.terminalStatus ?? result.turn?.status ?? null,
       threadId: result.threadId,
       turnId: result.turnId,
       payload,
@@ -416,6 +425,8 @@ async function executeReviewRun(request) {
     prompt,
     model: request.model,
     sandbox: "read-only",
+    durable: true,
+    expectedWorkspace: context.repoRoot,
     outputSchema: readOutputSchema(REVIEW_SCHEMA),
     onProgress: request.onProgress
   });
@@ -446,6 +457,7 @@ async function executeReviewRun(request) {
 
   return {
     exitStatus: result.status,
+    terminalStatus: result.terminalStatus ?? result.turn?.status ?? null,
     threadId: result.threadId,
     turnId: result.turnId,
     payload,
@@ -509,7 +521,14 @@ async function executeTaskRun(request) {
     requireBroker: Boolean(request.delegated),
     expectedWorkspace: workspaceRoot,
     beforeTurnStart: request.jobId ? () => {
-      if (getJob(workspaceRoot, request.jobId)?.cancelRequestedAt) {
+      const current = getJob(workspaceRoot, request.jobId);
+      if (!current) throw new Error("The admitted worktree incarnation is no longer available.");
+      if (request.delegated && (!current.ownerId || !validateJobGrant(workspaceRoot, request.jobId, {
+        ownerId: current.ownerId, ownerGeneration: current.ownerGeneration
+      }))) {
+        throw new Error("The admitted worktree grant no longer permits this execution.");
+      }
+      if (current.cancelRequestedAt) {
         const error = new Error("Cancelled before native turn start.");
         error.executionCancelled = true;
         throw error;
@@ -684,11 +703,11 @@ function requireTaskRequest(prompt, resumeLast) {
 }
 
 async function runForegroundCommand(job, runner, options = {}) {
+  upsertJob(job.workspaceRoot, { ...job, status: "queued", phase: "queued" });
   const { logFile, progress } = createTrackedProgress(job, {
     logFile: options.logFile,
     stderr: !options.json
   });
-  upsertJob(job.workspaceRoot, { ...job, logFile, status: "queued", phase: "queued" });
   const execution = await runTrackedJob(job, () => runner(progress), { logFile });
   outputResult(options.json ? execution.payload : execution.rendered, options.json);
   if (execution.exitStatus !== 0) {
@@ -715,10 +734,10 @@ function launchAdmittedTask(job) {
 }
 
 function enqueueBackgroundTask(job, request) {
+  const queuedRecord = { ...job, status: "queued", phase: "queued", request };
+  upsertJob(job.workspaceRoot, queuedRecord);
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
-  const queuedRecord = { ...job, status: "queued", phase: "queued", logFile, request };
-  upsertJob(job.workspaceRoot, queuedRecord);
   launchAdmittedTask(queuedRecord);
 
   return {
@@ -752,7 +771,9 @@ export function enqueueDelegatedTask(input) {
   };
   const admission = admitJob(input.worktreeRoot, {
     requestId: input.requestId,
-    repositoryRoot: input.repositoryRoot,
+    repositoryId: input.repositoryId,
+    worktreeId: input.worktreeId,
+    grantGeneration: input.grantGeneration,
     worktreeRoot: input.worktreeRoot,
     taskKey: input.taskKey,
     role: input.role,
@@ -819,7 +840,7 @@ async function handleReview(argv) {
 
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "cwd", "prompt-file"],
+    valueOptions: ["model", "effort", "cwd", "prompt-file", "task-key"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"],
     aliasMap: {
       m: "model"
@@ -838,6 +859,10 @@ async function handleTask(argv) {
     throw new Error("Choose either --resume/--resume-last or --fresh.");
   }
   const write = Boolean(options.write);
+  const taskKey = options["task-key"] ?? null;
+  if (taskKey !== null && !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(taskKey)) {
+    throw new Error("Provide a valid task key.");
+  }
   const taskMetadata = buildTaskRunMetadata({
     prompt,
     resumeLast
@@ -847,7 +872,7 @@ async function handleTask(argv) {
     ensureCodexAvailable(cwd);
     requireTaskRequest(prompt, resumeLast);
 
-    const job = buildTaskJob(workspaceRoot, taskMetadata, write);
+    const job = { ...buildTaskJob(workspaceRoot, taskMetadata, write), taskKey };
     const request = buildTaskRequest({
       cwd,
       model,
@@ -862,7 +887,7 @@ async function handleTask(argv) {
     return;
   }
 
-  const job = buildTaskJob(workspaceRoot, taskMetadata, write);
+  const job = { ...buildTaskJob(workspaceRoot, taskMetadata, write), taskKey };
   await runForegroundCommand(
     job,
     (progress) =>
@@ -1060,6 +1085,66 @@ async function handleCancel(argv) {
   outputCommandResult(payload, rendered, options.json);
 }
 
+function handleGrantWorktree(argv) {
+  const { options } = parseCommandInput(argv, {
+    valueOptions: ["cwd", "session", "profile"], booleanOptions: ["json"]
+  });
+  const sessionId = options.session;
+  if (!options.cwd || typeof sessionId !== "string" ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(sessionId) ||
+      !["read-only", "workspace-write"].includes(options.profile)) {
+    throw new Error("Use --cwd, --session and --profile read-only|workspace-write to grant a worktree.");
+  }
+  const cwd = fs.realpathSync(resolveCommandCwd(options));
+  if (fs.realpathSync(ensureGitRepository(cwd)) !== cwd) {
+    throw new Error("Grant the exact Git worktree root.");
+  }
+  const grant = grantWorktree(cwd, sessionId, options.profile);
+  outputResult(options.json ? grant : `Granted ${options.profile} for ${cwd} to session ${sessionId}.\n`, options.json);
+}
+
+export async function reconcileExactJob(workspaceRoot, jobId, checkAuthority) {
+  const job = getJob(workspaceRoot, jobId);
+  if (!job) throw new Error("Job unavailable in this worktree incarnation.");
+  if (job.status !== "unknown") return job;
+
+  let proof;
+  if (job.threadId && job.turnId) {
+    proof = await readNativeTerminalTurn(workspaceRoot, { threadId: job.threadId, turnId: job.turnId });
+  } else if (!job.ownerId && job.ownerGeneration === 0) {
+    proof = { disposition: "not-dispatched" };
+  }
+  if (!proof) return job;
+  checkAuthority?.();
+  const resolution = settleUnknownJob(workspaceRoot, jobId, proof);
+  return resolution.job ?? job;
+}
+
+async function handleReconcileJob(argv) {
+  const { options } = parseCommandInput(argv, {
+    valueOptions: ["cwd", "job-id"], booleanOptions: ["json"]
+  });
+  if (!options["job-id"]) throw new Error("Provide an exact --job-id.");
+  const job = await reconcileExactJob(resolveCommandWorkspace(options), options["job-id"]);
+  const view = { jobId: job.id, status: job.status, threadId: job.threadId ?? null, turnId: job.turnId ?? null };
+  outputResult(options.json ? view : `${job.id}: ${job.status}\n`, options.json);
+}
+
+function handleAbandonUnknown(argv) {
+  const { options } = parseCommandInput(argv, {
+    valueOptions: ["job-id", "evidence"], booleanOptions: ["confirm-abandon", "json"]
+  });
+  if (!options["job-id"] || !options["confirm-abandon"] || !options.evidence?.trim() ||
+      options.evidence.length > 1000) {
+    throw new Error("Specify an exact --job-id, concise --evidence, and --confirm-abandon after checking for surviving work.");
+  }
+  const settled = settleUnknownJob(null, options["job-id"], {
+    disposition: "abandoned", evidence: options.evidence.trim(), confirmAbandon: true
+  });
+  if (!settled.settled) throw new Error("No matching unknown job was available for abandonment.");
+  outputResult(options.json ? settled : `Recorded operator abandonment for ${options["job-id"]}. Inspect status for the retained outcome.\n`, options.json);
+}
+
 async function main() {
   const [subcommand, ...argv] = process.argv.slice(2);
   if (!subcommand || subcommand === "help" || subcommand === "--help") {
@@ -1068,6 +1153,15 @@ async function main() {
   }
 
   switch (subcommand) {
+    case "grant-worktree":
+      handleGrantWorktree(argv);
+      break;
+    case "reconcile-job":
+      await handleReconcileJob(argv);
+      break;
+    case "abandon-unknown":
+      handleAbandonUnknown(argv);
+      break;
     case "setup":
       await handleSetup(argv);
       break;

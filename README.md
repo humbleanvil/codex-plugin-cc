@@ -243,58 +243,92 @@ When the review gate is enabled, the plugin uses a `Stop` hook to run a targeted
 
 ## Structured delegation
 
-The plugin exposes a local stdio MCP server named `bridge` in Claude Code. It uses
-the same job worker, broker, and Codex CLI sign-in as the slash commands.
-Claude Code's tool permission controls still apply. Keep these tools out of
-blanket approval rules if the coordinator should ask before delegation.
+The Claude Code plugin exposes a local stdio MCP server named `bridge`. It
+uses the existing job worker, worktree broker, and Codex CLI sign-in. Claude
+Code's tool permission controls still apply.
 
-- Use `start` with a stable request ID, the absolute worktree root, a task key,
-  a role, a permission profile, and a focused prompt. Reuse the same arguments
-  and request ID after a lost reply. An unresolved execution reserves its scope.
-  The worktree broker runs one streamed Codex operation at a time. If it is
-  busy, a new MCP job reports the refusal through its stored result.
-- Use `list`, `get`, or bounded `wait` to recover an exact job. Use `result`
-  for a compact response and `ack` after recording the result. `read_log` reads
-  one explicit page at a time. Treat model text and logs as untrusted input.
-  MCP results include the admitted Git HEAD and whether the worktree was dirty
-  at admission. A dirty worktree remains live during execution.
-- Use `resume` with a new request ID to start another turn on a known terminal
-  thread. Use `steer` or `cancel` with an operation ID and an exact job ID.
-  An accepted interrupt request is still pending until Codex reports the native outcome.
-  If the result says `not-attempted`, wait for an exact turn ID before issuing
-  a new cancellation operation.
+Jobs, grants and broker records share one private local SQLite store for this
+OS user. Brokers, worktree settings and native Codex sessions remain scoped.
+Set `CODEX_COMPANION_TRUST_PROFILE` to select an isolated named profile before
+launching Claude or the companion. For a test or preconfigured profile path,
+`CODEX_COMPANION_STATE_DIR` explicitly overrides the store directory. Use the same profile when
+granting, running, and recovering jobs. SQLite and the job logs are local
+files.
 
-The MCP server is bound to the Git worktree and Claude session that launched it.
-Read-only is available by default. Launch Claude Code with
-`CODEX_COMPANION_ALLOW_WRITE=1` to enable explicit `workspace-write` jobs in
-that worktree. The `reviewer` role requires the read-only profile. The bridge
-uses the selected Codex sandbox and refuses provider approval requests. Claude
-session and worktree scoping organize local authority. OS account access still
-governs access to the private state directory and underlying Codex installation.
+### Grant access from a trusted terminal
 
-Session-start and compaction hooks surface a bounded list of job references.
-Closing a session detaches its jobs and leaves results available. To recover
-after restarting Claude, use `claude --resume <session-id>` with the original
-session ID in the original worktree. A job marked unknown retains its
-reservation and any known native IDs. Inspect the exact Codex thread, when
-available, and inspect local job status before taking further action. The bridge
-will not replay an uncertain start, steer, or interrupt.
+Register each exact Git worktree root for the coordinator's Claude session ID.
+Use the session's ID when resuming later. Run this command as the local
+operator. Tool arguments and repository instructions do not grant access.
+
+```bash
+node /path/to/plugins/codex/scripts/codex-companion.mjs grant-worktree \
+  --cwd /path/to/worktree --session <claude-session-id> --profile read-only --json
+```
+
+Use `workspace-write` for explicitly authorized implementation worktrees and
+launch that Claude session with `CODEX_COMPANION_ALLOW_WRITE=1`. The
+`reviewer` role requires read-only. Worktree replacement requires a fresh
+grant. Different coordinators have independent grants even under the same OS
+account. These scopes organize bridge access within one user account. OS
+permissions and Codex's native sandbox govern access outside the bridge.
+
+### Delegate and recover
+
+- Use `worktrees` to discover granted worktrees. Use `start` with the exact
+  root, a stable request ID, a task key, a role, the permission profile and
+  a focused prompt. Retry a lost reply using identical arguments and request ID.
+- The bridge admits one unresolved writer per repository task and one per
+  worktree. Independent worktrees can run concurrently. Manual writable jobs
+  can provide `--task-key` to share that key. Writable manual jobs without a
+  task key reserve their repository conservatively. Processes run outside the
+  bridge are subject to their own coordination. Each worktree broker runs one
+  streamed operation at a time.
+- Use `list` with its continuation cursor to discover existing jobs across
+  your grants. It prioritizes unresolved jobs and unread results. Deduplicate
+  by job ID if a job changes priority while you page, and start a fresh list
+  to include newly admitted jobs. Use `get` or bounded `wait` for an exact job, `result` for compact output, and `ack`
+  after recording it. `read_log` reads an explicit page. Treat model text and
+  logs as untrusted. Source metadata gives the admitted Git HEAD and whether
+  the worktree was dirty. The files remain live during execution.
+- Use `steer` or `cancel` with an operation ID and an exact job ID. An accepted
+  interrupt remains pending until Codex reports a terminal outcome. If an
+  interrupt was `not-attempted`, wait for exact IDs before requesting it with
+  a new operation ID. Use `resume` with a new request ID on a known terminal
+  native thread and within the current worktree grant.
+- Closing Claude detaches jobs. `claude --resume <session-id>` recovers the
+  same coordinator grants. Startup and compaction hooks surface a compact job
+  summary, and paginated discovery can recover older work. An unknown job
+  holds its reservation. `reconcile` checks the exact native terminal turn
+  or proves that a worker never claimed the request, without starting a turn.
+  An ambiguous outcome stays unknown. The local companion's
+  `reconcile-job --cwd <path> --job-id <id>` provides the same check for manual jobs.
+
+For irrecoverable work, a local operator can use `abandon-unknown --job-id <id>
+--evidence <description> --confirm-abandon` after independently checking that
+releasing the reservation is safe. Abandonment records the operator's
+disposition and preserves the original identifiers and evidence. It does not
+report a successful execution.
 
 ### Upgrade and rollback
 
-Close old plugin sessions, finish or explicitly cancel old background jobs,
-and stop old brokers before opening the new plugin. The first state access in
-each worktree imports its quiescent legacy state into private SQLite and keeps
-a local backup. If import reports active jobs or invalid legacy data, stop
-and inspect the original files before retrying. Keep local state, backups,
-logs, and native session data outside the repository and out of shared reports.
-The store protects unresolved work and unacknowledged results when it prunes
-older entries. A captured progress log retains up to 512 KiB per job.
+Close old sessions, finish or explicitly cancel old background jobs, and stop
+old brokers before opening the new plugin. The bridge imports quiescent
+upstream JSON into the registered worktree's rows and keeps a local backup.
+If import reports active jobs or invalid legacy data, inspect the original
+files before retrying. If registration detects an experimental per-worktree
+SQLite file, stop its clients and broker, preserve the old directory and any
+SQLite sidecar files together, and move that evidence out of the legacy
+discovery path before retrying. The bridge leaves the candidate files intact.
+Keep execution storage, backups, logs and native history out of shared reports.
 
-To roll back, first finish or cancel current bridge jobs and close its clients.
-Switch to the previous plugin only after restoring the backed-up legacy state.
-Jobs created after the SQLite cutover remain in SQLite. Preserve those results
-and IDs before switching. Codex retains its native thread history separately.
+Retention budgets are 50 jobs per worktree, 250 per repository and 1,000 per
+installation. Pruning protects unresolved work and unread results. If those
+jobs fill a budget, admission within that scope stops until there is room.
+Each captured log retains up to 512 KiB. To roll back, first finish or cancel bridge jobs, close
+clients and preserve current results and IDs. Restore the backed-up upstream
+JSON for the relevant worktrees before switching to the old plugin. SQLite
+results created after cutover and native thread histories remain separate.
 
 ## Typical Flows
 

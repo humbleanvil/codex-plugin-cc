@@ -228,11 +228,13 @@ export function buildStatusSnapshot(cwd, options = {}) {
     .filter((job) => job.status === "queued" || job.status === "running")
     .map((job) => enrichJob(job, { maxProgressLines }));
 
-  const latestFinishedRaw = jobs.find((job) => job.status !== "queued" && job.status !== "running") ?? null;
+  const unknown = jobs.filter((job) => job.status === "unknown").map((job) => enrichJob(job, { maxProgressLines }));
+  const finished = (job) => !["queued", "running", "unknown"].includes(job.status);
+  const latestFinishedRaw = jobs.find(finished) ?? null;
   const latestFinished = latestFinishedRaw ? enrichJob(latestFinishedRaw, { maxProgressLines }) : null;
 
   const recent = (options.all ? jobs : jobs.slice(0, maxJobs))
-    .filter((job) => job.status !== "queued" && job.status !== "running" && job.id !== latestFinished?.id)
+    .filter((job) => finished(job) && job.id !== latestFinished?.id)
     .map((job) => enrichJob(job, { maxProgressLines }));
 
   return {
@@ -240,6 +242,7 @@ export function buildStatusSnapshot(cwd, options = {}) {
     config,
     sessionRuntime: getSessionRuntimeStatus(options.env, workspaceRoot),
     running,
+    unknown,
     latestFinished,
     recent,
     needsReview: Boolean(config.stopReviewGate)
@@ -263,26 +266,14 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 export function resolveResultJob(cwd, reference) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const jobs = sortJobsNewestFirst(reference ? listJobs(workspaceRoot) : filterJobsForCurrentSession(listJobs(workspaceRoot)));
-  const selected = matchJobReference(
-    jobs,
-    reference,
-    (job) => job.status === "completed" || job.status === "failed" || job.status === "cancelled"
-  );
-
-  if (selected) {
-    return { workspaceRoot, job: selected };
+  const terminal = (job) => ["completed", "failed", "cancelled", "interrupted", "abandoned", "not-dispatched"].includes(job.status);
+  const job = reference ? matchJobReference(jobs, reference) : jobs.find(terminal);
+  if (job && terminal(job)) return { workspaceRoot, job };
+  if (job?.status === "unknown") {
+    throw new Error(`Job ${job.id} has an unknown outcome. Use bridge reconcile or the local reconcile-job command.`);
   }
-
-  const active = matchJobReference(jobs, reference, (job) => job.status === "queued" || job.status === "running");
-  if (active) {
-    throw new Error(`Job ${active.id} is still ${active.status}. Check /codex:status and try again once it finishes.`);
-  }
-
-  if (reference) {
-    throw new Error(`No finished job found for "${reference}". Run /codex:status to inspect active jobs.`);
-  }
-
-  throw new Error("No finished Codex jobs found for this repository yet.");
+  if (job) throw new Error(`Job ${job.id} is still ${job.status}. Check /codex:status and try again once it finishes.`);
+  throw new Error("No finished Codex jobs found for this worktree yet.");
 }
 
 export function resolveCancelableJob(cwd, reference, options = {}) {

@@ -28,39 +28,64 @@ function connectToEndpoint(endpoint) {
   return net.createConnection({ path: target.path });
 }
 
-export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000, expectedEpoch = null) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const ready = await new Promise((resolve) => {
-      const socket = connectToEndpoint(endpoint);
-      socket.setEncoding("utf8");
-      let buffer = "";
-      let settled = false;
-      const finish = (value) => {
-        if (settled) return;
-        settled = true;
-        socket.destroy();
-        resolve(value);
-      };
-      socket.on("connect", () => {
-        socket.write(`${JSON.stringify({ id: 1, method: "initialize", params: {} })}\n`);
-      });
-      socket.on("data", (chunk) => {
-        buffer += chunk;
-        const newline = buffer.indexOf("\n");
-        if (newline === -1) return;
-        try {
-          const message = JSON.parse(buffer.slice(0, newline));
-          const epoch = message.result?.brokerEpoch;
-          finish(message.id === 1 && !message.error && typeof epoch === "string" && (!expectedEpoch || epoch === expectedEpoch));
-        } catch {
-          finish(false);
-        }
-      });
-      socket.on("error", () => finish(false));
-      socket.on("close", () => finish(false));
+export async function inspectBrokerEndpoint(endpoint, timeoutMs = 150, expectedEpoch = null) {
+  return new Promise((resolve) => {
+    let socket;
+    let connected = false;
+    let settled = false;
+    let buffer = "";
+    const finish = (state) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket?.destroy();
+      resolve(state);
+    };
+    const timer = setTimeout(() => finish("uncertain"), Math.max(1, timeoutMs));
+    try {
+      socket = connectToEndpoint(endpoint);
+    } catch {
+      finish("uncertain");
+      return;
+    }
+    socket.setEncoding("utf8");
+    socket.on("connect", () => {
+      connected = true;
+      socket.write(`${JSON.stringify({ id: 1, method: "initialize", params: {} })}\n`);
     });
-    if (ready) return true;
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      if (buffer.length > 64 * 1024) {
+        finish("uncertain");
+        return;
+      }
+      const newline = buffer.indexOf("\n");
+      if (newline === -1) return;
+      try {
+        const message = JSON.parse(buffer.slice(0, newline));
+        const epoch = message.result?.brokerEpoch;
+        finish(message.id === 1 && !message.error && typeof epoch === "string" && (!expectedEpoch || epoch === expectedEpoch)
+          ? "ready"
+          : "uncertain");
+      } catch {
+        finish("uncertain");
+      }
+    });
+    socket.on("error", /** @param {Error & {code?: string}} error */ (error) => {
+      const absent = !connected && ["ENOENT", "ECONNREFUSED"].includes(error.code);
+      finish(absent ? "absent" : "uncertain");
+    });
+    socket.on("close", () => {
+      if (!settled) finish(connected ? "uncertain" : "absent");
+    });
+  });
+}
+
+export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000, expectedEpoch = null) {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (Date.now() < deadline) {
+    const state = await inspectBrokerEndpoint(endpoint, Math.min(150, deadline - Date.now()), expectedEpoch);
+    if (state === "ready") return true;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   return false;
@@ -72,9 +97,11 @@ export async function sendBrokerShutdown(endpoint, brokerEpoch) {
     socket.setEncoding("utf8");
     let buffer = "";
     let settled = false;
+    const timeout = setTimeout(() => finish(reject, new Error("Timed out waiting for broker shutdown handshake.")), 2000);
     const finish = (callback, value) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timeout);
       socket.destroy();
       callback(value);
     };
@@ -132,18 +159,35 @@ export function loadBrokerSession(cwd) {
 export async function ensureBrokerSession(cwd, options = {}) {
   const ownerId = crypto.randomUUID();
   const leaseMs = options.leaseMs ?? BROKER_STARTUP_LEASE_MS;
-  const claim = beginBrokerStartup(cwd, { ownerId, leaseMs });
+  const discoveryDeadline = options._discoveryDeadline ?? Date.now() + (options.timeoutMs ?? 2500);
+  const prior = getBrokerSession(cwd);
+  let expectedEpoch;
+  if (prior && ["running", "legacy"].includes(prior.state) && prior.leaseUntil <= Date.now()) {
+    if (!prior.endpoint || !prior.epoch) return null;
+    const endpointState = await inspectBrokerEndpoint(prior.endpoint, options.staleEndpointProbeMs ?? 250, prior.epoch);
+    if (endpointState === "ready") return prior;
+    if (endpointState !== "absent") return null;
+    expectedEpoch = prior.epoch;
+  } else if (prior?.state === "starting" && prior.leaseUntil <= Date.now()) {
+    // The generation CAS fences a delayed startup from publishing after replacement.
+    expectedEpoch = prior.epoch;
+  } else if (prior?.state === "failed") {
+    // Failed startups have no published endpoint; replace only the observed generation.
+    expectedEpoch = prior.epoch;
+  }
+  const claim = beginBrokerStartup(cwd, { ownerId, leaseMs, expectedEpoch });
 
   if (!claim.claimed) {
-    const deadline = Date.now() + (options.timeoutMs ?? 2500);
-    while (Date.now() < deadline) {
+    while (Date.now() < discoveryDeadline) {
       const current = getBrokerSession(cwd);
       if (current?.state === "running" && current.endpoint &&
           await waitForBrokerEndpoint(current.endpoint, 150, current.epoch)) {
         return current;
       }
       if (!current || current.epoch !== claim.epoch || current.state === "failed" || current.leaseUntil <= Date.now()) {
-        return ensureBrokerSession(cwd, options);
+        if (Date.now() >= discoveryDeadline) return null;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return ensureBrokerSession(cwd, { ...options, _discoveryDeadline: discoveryDeadline });
       }
       await new Promise((resolve) => setTimeout(resolve, 50));
     }

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,9 +8,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { makeTempDir } from "./helpers.mjs";
+import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 import {
   acknowledgeJob,
+  acknowledgeCoordinatorJob,
   admitJob,
   abandonBrokerStartup,
   attachSession,
@@ -20,7 +22,14 @@ import {
   clearBrokerSession,
   detachSession,
   getConfig,
+  getWorktreeIdentity,
+  getWorktreeGrant,
+  grantWorktree,
+  listCoordinatorJobs,
+  listWorktreeGrants,
+  settleUnknownJob,
   getBrokerSession,
+  getCoordinatorJob,
   getJob,
   getSessionOwner,
   heartbeatJob,
@@ -50,41 +59,60 @@ const modulePath = fileURLToPath(new URL("../plugins/codex/scripts/lib/state.mjs
 
 function usePluginData() {
   const pluginDataDir = makeTempDir();
+  const stateDir = path.join(pluginDataDir, "installation-state");
   const ownedWorkspaces = [];
   const prior = process.env.CLAUDE_PLUGIN_DATA;
+  const priorStateRoot = process.env.CODEX_COMPANION_STATE_DIR;
   process.env.CLAUDE_PLUGIN_DATA = pluginDataDir;
+  process.env.CODEX_COMPANION_STATE_DIR = stateDir;
   const cleanup = () => {
     if (prior == null) {
       delete process.env.CLAUDE_PLUGIN_DATA;
     } else {
       process.env.CLAUDE_PLUGIN_DATA = prior;
     }
+    if (priorStateRoot == null) delete process.env.CODEX_COMPANION_STATE_DIR;
+    else process.env.CODEX_COMPANION_STATE_DIR = priorStateRoot;
     for (const workspace of ownedWorkspaces) fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(pluginDataDir, { recursive: true, force: true });
   };
   cleanup.workspace = () => {
     const workspace = makeTempDir();
+    initGitRepo(workspace);
+    run("git", ["commit", "--allow-empty", "-m", "test base"], { cwd: workspace });
     ownedWorkspaces.push(workspace);
     return workspace;
   };
   return cleanup;
 }
 
+function legacyStateDir(workspace) {
+  const root = fs.realpathSync.native(workspace);
+  const slugSource = path.basename(root) || "workspace";
+  const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
+  const hash = createHash("sha256").update(root).digest("hex").slice(0, 16);
+  return path.join(process.env.CLAUDE_PLUGIN_DATA, "state", `${slug}-${hash}`);
+}
+
 function admission(workspace, overrides = {}) {
   const id = overrides.id ?? "job-1";
   const requestId = overrides.requestId ?? "request-1";
-  const repositoryRoot = overrides.repositoryRoot ?? "/repo";
-  const worktreeRoot = overrides.worktreeRoot ?? "/repo/worktree";
+  const identity = getWorktreeIdentity(workspace);
+  const repositoryRoot = overrides.repositoryRoot ?? identity.repositoryRoot;
+  const worktreeRoot = overrides.worktreeRoot ?? identity.workspaceRoot;
   const taskKey = overrides.taskKey ?? "task-1";
   const role = overrides.role ?? "implementer";
   return {
     requestId,
     repositoryRoot,
     worktreeRoot,
+    repositoryId: identity.repositoryId,
+    worktreeId: identity.worktreeId,
     taskKey,
     role,
     ...(overrides.ownerSessionId ? { ownerSessionId: overrides.ownerSessionId } : {}),
     ...(overrides.ownerSessionGeneration != null ? { ownerSessionGeneration: overrides.ownerSessionGeneration } : {}),
+    ...(overrides.grantGeneration != null ? { grantGeneration: overrides.grantGeneration } : {}),
     job: { id, title: "Synthetic job", sessionId: overrides.ownerSessionId ?? null },
     request: { prompt: overrides.prompt ?? "synthetic fixture prompt" }
   };
@@ -110,7 +138,7 @@ function childApiScript(body) {
   return `import * as store from ${JSON.stringify(pathToFileURL(modulePath).href)};\n${body}`;
 }
 
-test("state path is a private per-workspace SQLite file and config uses the store", () => {
+test("state path is one private installation SQLite file with worktree-scoped jobs and config", () => {
   const cleanup = usePluginData();
   try {
     const workspace = cleanup.workspace();
@@ -120,15 +148,40 @@ test("state path is a private per-workspace SQLite file and config uses the stor
     assert.equal(getConfig(workspace).stopReviewGate, true);
     assert.equal(fs.statSync(resolveStateFile(workspace)).mode & 0o777, 0o600);
     assert.equal(fs.statSync(stateDir).mode & 0o777, 0o700);
-    assert.equal(fs.existsSync(path.join(stateDir, "state.json")), false);
+    const sibling = cleanup.workspace();
+    assert.equal(resolveStateFile(sibling), resolveStateFile(workspace));
+    assert.equal(getConfig(sibling).stopReviewGate, false);
   } finally {
+    cleanup();
+  }
+});
+
+test("Git identity rejects an unregistered copy of a worktree .git pointer", () => {
+  const cleanup = usePluginData();
+  const outside = makeTempDir();
+  let workspace;
+  let linked;
+  try {
+    workspace = cleanup.workspace();
+    linked = path.join(outside, "linked-worktree");
+    const added = run("git", ["worktree", "add", "--detach", linked, "HEAD"], { cwd: workspace });
+    assert.equal(added.status, 0, added.stderr);
+    const copied = path.join(outside, "copied-pointer");
+    fs.mkdirSync(copied);
+    fs.copyFileSync(path.join(linked, ".git"), path.join(copied, ".git"));
+    assert.throws(() => getWorktreeIdentity(copied), /registered Git worktree identity/);
+  } finally {
+    if (linked && workspace) run("git", ["worktree", "remove", "--force", linked], { cwd: workspace });
+    fs.rmSync(outside, { recursive: true, force: true });
     cleanup();
   }
 });
 
 test("fallback state resolves below the user's durable Codex data directory", () => {
   const prior = process.env.CLAUDE_PLUGIN_DATA;
+  const priorStateRoot = process.env.CODEX_COMPANION_STATE_DIR;
   delete process.env.CLAUDE_PLUGIN_DATA;
+  delete process.env.CODEX_COMPANION_STATE_DIR;
   const workspace = makeTempDir();
   try {
     const stateDir = resolveStateDir(workspace);
@@ -138,6 +191,8 @@ test("fallback state resolves below the user's durable Codex data directory", ()
     fs.rmSync(workspace, { recursive: true, force: true });
     if (prior == null) delete process.env.CLAUDE_PLUGIN_DATA;
     else process.env.CLAUDE_PLUGIN_DATA = prior;
+    if (priorStateRoot == null) delete process.env.CODEX_COMPANION_STATE_DIR;
+    else process.env.CODEX_COMPANION_STATE_DIR = priorStateRoot;
   }
 });
 
@@ -145,7 +200,7 @@ test("legacy JSON migration is backed up, transactional, and refuses active jobs
   const cleanup = usePluginData();
   try {
     const workspace = cleanup.workspace();
-    const stateDir = resolveStateDir(workspace);
+    const stateDir = legacyStateDir(workspace);
     const jobsDir = path.join(stateDir, "jobs");
     fs.mkdirSync(jobsDir, { recursive: true });
     const legacy = {
@@ -164,7 +219,8 @@ test("legacy JSON migration is backed up, transactional, and refuses active jobs
 
     assert.throws(() => listJobs(workspace), /queued or running jobs/);
     const emptyDb = new DatabaseSync(resolveStateFile(workspace));
-    assert.equal(emptyDb.prepare("PRAGMA user_version").get().user_version, 0);
+    assert.equal(emptyDb.prepare("PRAGMA user_version").get().user_version, 2);
+    assert.equal(emptyDb.prepare("SELECT COUNT(*) AS count FROM jobs").get().count, 0);
     emptyDb.close();
     legacy.jobs[1].status = "failed";
     fs.writeFileSync(legacyPath, `${JSON.stringify(legacy, null, 2)}\n`);
@@ -173,12 +229,13 @@ test("legacy JSON migration is backed up, transactional, and refuses active jobs
     assert.equal(getConfig(workspace).stopReviewGate, true);
     assert.equal(getJob(workspace, "job-done").result, "retained");
     assert.equal(getJob(workspace, "job-active").status, "failed");
-    assert.equal(fs.existsSync(path.join(stateDir, "state-json-backup", "state.json")), true);
-    assert.equal(fs.existsSync(path.join(stateDir, "state-json-backup", "job-done.json")), true);
+    const backupDir = path.join(resolveStateDir(workspace), "legacy-backups", getWorktreeIdentity(workspace).worktreeId, "state-json-backup");
+    assert.equal(fs.existsSync(path.join(backupDir, "state.json")), true);
+    assert.equal(fs.existsSync(path.join(backupDir, "job-done.json")), true);
     assert.equal(fs.existsSync(legacyPath), false);
     assert.equal(fs.existsSync(path.join(jobsDir, "job-done.json")), false);
     assert.equal(fs.readFileSync(path.join(jobsDir, "job-done.log"), "utf8"), "fixture log\n");
-    assert.equal(fs.existsSync(path.join(stateDir, "state-json-backup", "migration-complete")), true);
+    assert.equal(fs.existsSync(path.join(backupDir, "migration-complete")), true);
   } finally {
     cleanup();
   }
@@ -188,15 +245,15 @@ test("migration rejects active orphan job records and recovers an empty database
   const cleanup = usePluginData();
   try {
     const workspace = cleanup.workspace();
-    const stateDir = resolveStateDir(workspace);
+    const stateDir = legacyStateDir(workspace);
     const jobsDir = path.join(stateDir, "jobs");
     fs.mkdirSync(jobsDir, { recursive: true });
     fs.writeFileSync(path.join(stateDir, "state.json"), JSON.stringify({ jobs: [], config: {} }));
     fs.writeFileSync(path.join(jobsDir, "orphan-running.json"), JSON.stringify({ id: "orphan-running", status: "running" }));
     assert.throws(() => listJobs(workspace), /queued or running jobs/);
     fs.rmSync(path.join(jobsDir, "orphan-running.json"));
-    const partialBackup = path.join(stateDir, "state-json-backup");
-    fs.mkdirSync(partialBackup);
+    const partialBackup = path.join(resolveStateDir(workspace), "legacy-backups", getWorktreeIdentity(workspace).worktreeId, "state-json-backup");
+    fs.mkdirSync(partialBackup, { recursive: true });
     fs.writeFileSync(path.join(partialBackup, "partial"), "interrupted copy");
     assert.deepEqual(listJobs(workspace), []);
     assert.equal(fs.existsSync(path.join(partialBackup, "partial")), false);
@@ -210,7 +267,7 @@ test("migration imports terminal orphan records and rejects inconsistent file id
   const cleanup = usePluginData();
   try {
     const workspace = cleanup.workspace();
-    const stateDir = resolveStateDir(workspace);
+    const stateDir = legacyStateDir(workspace);
     const jobsDir = path.join(stateDir, "jobs");
     fs.mkdirSync(jobsDir, { recursive: true });
     const orphanLog = path.join(jobsDir, "orphan-terminal.log");
@@ -222,12 +279,12 @@ test("migration imports terminal orphan records and rejects inconsistent file id
     const imported = getJob(workspace, "orphan-terminal");
     assert.equal(imported.result, "kept from orphan");
     assert.equal(imported.status, "failed");
-    assert.equal(imported.logFile, orphanLog);
-    assert.equal(fs.existsSync(path.join(stateDir, "state-json-backup", "orphan-terminal.json")), true);
+    assert.equal(imported.logFile, path.join(resolveJobsDir(workspace), "orphan-terminal.log"));
+    assert.equal(fs.existsSync(path.join(resolveStateDir(workspace), "legacy-backups", getWorktreeIdentity(workspace).worktreeId, "state-json-backup", "orphan-terminal.json")), true);
     assert.equal(fs.existsSync(path.join(jobsDir, "orphan-terminal.json")), false);
 
     const otherWorkspace = cleanup.workspace();
-    const otherStateDir = resolveStateDir(otherWorkspace);
+    const otherStateDir = legacyStateDir(otherWorkspace);
     const otherJobsDir = path.join(otherStateDir, "jobs");
     fs.mkdirSync(otherJobsDir, { recursive: true });
     fs.writeFileSync(path.join(otherStateDir, "state.json"), JSON.stringify({ config: {}, jobs: [] }));
@@ -239,13 +296,38 @@ test("migration imports terminal orphan records and rejects inconsistent file id
   }
 });
 
+test("unreleased per-worktree SQLite evidence blocks registration without being changed", () => {
+  const cleanup = usePluginData();
+  try {
+    const existing = cleanup.workspace();
+    setConfig(existing, "stopReviewGate", true);
+    const target = cleanup.workspace();
+    const candidateDir = legacyStateDir(target);
+    fs.mkdirSync(candidateDir, { recursive: true });
+    const candidateFile = path.join(candidateDir, "state.sqlite");
+    const candidate = new DatabaseSync(candidateFile);
+    candidate.exec("CREATE TABLE fixture_evidence(value TEXT); INSERT INTO fixture_evidence VALUES ('preserve me');");
+    candidate.close();
+    const originalBytes = fs.readFileSync(candidateFile);
+
+    assert.throws(() => listJobs(target), /unreleased per-worktree SQLite candidate exists/);
+    assert.deepEqual(fs.readFileSync(candidateFile), originalBytes);
+    assert.equal(getConfig(existing).stopReviewGate, true);
+    const db = new DatabaseSync(resolveStateFile(existing));
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM worktrees").get().count, 1);
+    db.close();
+  } finally {
+    cleanup();
+  }
+});
+
 test("old temporary fallback migrates into the stable private store and preserves logs", () => {
   const cleanup = usePluginData();
   let oldTempStateDir;
   try {
     const workspace = cleanup.workspace();
     const newStateDir = resolveStateDir(workspace);
-    oldTempStateDir = path.join(os.tmpdir(), "codex-companion", path.basename(newStateDir));
+    oldTempStateDir = path.join(os.tmpdir(), "codex-companion", path.basename(legacyStateDir(workspace)));
     fs.mkdirSync(path.join(oldTempStateDir, "jobs"), { recursive: true });
     const logFile = path.join(oldTempStateDir, "jobs", "old-job.log");
     fs.writeFileSync(logFile, "legacy log\n");
@@ -257,7 +339,7 @@ test("old temporary fallback migrates into the stable private store and preserve
 
     const migrated = getJob(workspace, "old-job");
     assert.equal(migrated.result, "from temp");
-    assert.equal(migrated.logFile, path.join(newStateDir, "jobs", "old-job.log"));
+    assert.equal(migrated.logFile, path.join(resolveJobsDir(workspace), "old-job.log"));
     assert.equal(fs.readFileSync(migrated.logFile, "utf8"), "legacy log\n");
     assert.equal(fs.existsSync(path.join(oldTempStateDir, "state.json")), false);
     assert.equal(fs.existsSync(logFile), true);
@@ -309,6 +391,55 @@ test("multiprocess admission is idempotent and active task keys stay exclusive",
   }
 });
 
+test("writer admission is fenced across linked worktrees while read-only work remains independent", () => {
+  const cleanup = usePluginData();
+  const worktreeParent = makeTempDir();
+  let workspace;
+  const linked = path.join(worktreeParent, "sibling");
+  try {
+    workspace = cleanup.workspace();
+    const added = run("git", ["worktree", "add", "--detach", linked, "HEAD"], { cwd: workspace });
+    assert.equal(added.status, 0, added.stderr);
+
+    const readOnly = admission(workspace, { id: "reader-main", requestId: "reader-main-request", taskKey: "review-1", role: "reviewer" });
+    const readOnlyResult = admitJob(workspace, readOnly);
+    assert.equal(readOnlyResult.created, true);
+    const siblingReader = admitJob(linked, admission(linked, { id: "reader-sibling", requestId: "reader-sibling-request", taskKey: "review-1", role: "reviewer" }));
+    assert.equal(siblingReader.created, true);
+
+    const mainWriter = admission(workspace, { id: "writer-main", requestId: "writer-main-request", taskKey: "shared-write" });
+    mainWriter.job.write = true;
+    assert.equal(admitJob(workspace, mainWriter).created, true);
+    const sameTaskSibling = admission(linked, { id: "writer-sibling-same-task", requestId: "writer-sibling-same-task-request", taskKey: "shared-write" });
+    sameTaskSibling.job.write = true;
+    const blockedTask = admitJob(linked, sameTaskSibling);
+    assert.equal(blockedTask.created, false);
+    assert.equal(blockedTask.activeKey, true);
+
+    const otherTaskSibling = admission(linked, { id: "writer-sibling-other-task", requestId: "writer-sibling-other-task-request", taskKey: "other-write" });
+    otherTaskSibling.job.write = true;
+    assert.equal(admitJob(linked, otherTaskSibling).created, true);
+    const secondMainWriter = admission(workspace, { id: "writer-main-second", requestId: "writer-main-second-request", taskKey: "another-write" });
+    secondMainWriter.job.write = true;
+    assert.equal(admitJob(workspace, secondMainWriter).activeKey, true);
+
+    upsertJob(workspace, { id: "writer-main", status: "completed", write: true, taskKey: "shared-write" });
+    upsertJob(linked, { id: "writer-sibling-other-task", status: "completed", write: true, taskKey: "other-write" });
+    upsertJob(workspace, { id: "manual-writer", status: "running", write: true });
+    const managedBesideManual = admission(linked, { id: "writer-next", requestId: "writer-next-request", taskKey: "next-write" });
+    managedBesideManual.job.write = true;
+    const manualFence = admitJob(linked, managedBesideManual);
+    assert.equal(manualFence.created, false);
+    assert.equal(manualFence.activeKey, true);
+    upsertJob(workspace, { id: "manual-writer", status: "completed", write: true });
+    assert.equal(admitJob(linked, managedBesideManual).created, true);
+  } finally {
+    if (workspace) run("git", ["worktree", "remove", "--force", linked], { cwd: workspace });
+    fs.rmSync(worktreeParent, { recursive: true, force: true });
+    cleanup();
+  }
+});
+
 test("multiprocess worker claim has one owner and stale generations cannot overwrite", async () => {
   const cleanup = usePluginData();
   try {
@@ -333,6 +464,42 @@ test("multiprocess worker claim has one owner and stale generations cannot overw
   }
 });
 
+test("manual session-tagged rows claim without grants while managed rows enforce grant generation", () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    upsertJob(workspace, { id: "manual-session-job", status: "queued", sessionId: "native-session", write: true });
+    const manualClaim = claimJob(workspace, "manual-session-job", "manual-worker");
+    assert.equal(manualClaim.claimed, true);
+    updateJob(workspace, "manual-session-job", { status: "completed" }, { ownerId: "manual-worker", ownerGeneration: manualClaim.ownerGeneration });
+
+    const sessionId = "managed-session";
+    const owner = attachSession(workspace, sessionId);
+    const granted = grantWorktree(workspace, sessionId, "workspace-write");
+    const managed = admission(workspace, {
+      id: "managed-job",
+      requestId: "managed-request",
+      taskKey: "managed-task",
+      ownerSessionId: sessionId,
+      ownerSessionGeneration: owner.generation,
+      grantGeneration: granted.grant.grantGeneration
+    });
+    managed.job.write = true;
+    assert.equal(admitJob(workspace, managed).created, true);
+    const db = new DatabaseSync(resolveStateFile(workspace));
+    db.prepare("UPDATE worktree_grants SET generation=generation+1 WHERE session_id=? AND worktree_id=?").run(sessionId, getWorktreeIdentity(workspace).worktreeId);
+    db.close();
+
+    const managedClaim = claimJob(workspace, "managed-job", "managed-worker");
+    assert.equal(managedClaim.claimed, false);
+    assert.equal(managedClaim.staleGrant, true);
+    assert.equal(managedClaim.job.status, "cancelled");
+    assert.equal(managedClaim.job.ownerOutcome, "not-dispatched");
+  } finally {
+    cleanup();
+  }
+});
+
 test("expired owner heartbeat latches unknown without replay, but same generation may settle terminal", () => {
   const cleanup = usePluginData();
   try {
@@ -350,6 +517,47 @@ test("expired owner heartbeat latches unknown without replay, but same generatio
     const settled = updateJob(workspace, "job-1", { status: "completed", threadId: "thread-1", turnId: "turn-1", result: "fixture" }, { ownerId: "worker-incarnation", ownerGeneration: claim.ownerGeneration });
     assert.equal(settled.job.status, "completed");
     assert.equal(settled.job.threadId, "thread-1");
+  } finally {
+    cleanup();
+  }
+});
+
+test("unknown settlement requires exact native terminal evidence or proves no worker claim", () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    admitJob(workspace, admission(workspace));
+    const claim = claimJob(workspace, "job-1", "dead-worker-incarnation");
+    updateJob(workspace, "job-1", { phase: "running", threadId: "thread-exact", turnId: "turn-exact" }, { ownerId: "dead-worker-incarnation", ownerGeneration: claim.ownerGeneration });
+    const db = new DatabaseSync(resolveStateFile(workspace));
+    db.prepare("UPDATE jobs SET heartbeat_at=? WHERE id=?").run(Date.now() - 31_000, "job-1");
+    db.close();
+    assert.equal(getJob(workspace, "job-1").status, "unknown");
+
+    const observedAt = new Date().toISOString();
+    const canonicalWorkspace = getWorktreeIdentity(workspace).workspaceRoot;
+    const proof = {
+      threadId: "thread-exact",
+      turnId: "turn-exact",
+      terminalStatus: "completed",
+      result: "verified fixture result",
+      evidence: { method: "thread/read", threadId: "thread-exact", turnId: "turn-exact", workspace: canonicalWorkspace, terminalStatus: "completed", observedAt }
+    };
+    assert.throws(() => settleUnknownJob(workspace, "job-1", { ...proof, turnId: "turn-other" }), /exact persisted thread and turn/);
+    assert.throws(() => settleUnknownJob(workspace, "job-1", { ...proof, evidence: { ...proof.evidence, workspace: "/other/worktree" } }), /evidence does not prove/);
+    const settled = settleUnknownJob(workspace, "job-1", proof);
+    assert.equal(settled.settled, true);
+    assert.equal(settled.job.status, "completed");
+    assert.equal(settled.job.settlement.disposition, "native-terminal");
+
+    const noDispatch = admission(workspace, { id: "queued-dead", requestId: "queued-dead-request", taskKey: "queued-dead-task" });
+    admitJob(workspace, noDispatch);
+    const noDispatchDb = new DatabaseSync(resolveStateFile(workspace));
+    noDispatchDb.prepare("UPDATE jobs SET status='unknown',updated_at=? WHERE id=?").run(new Date(Date.now() - 31_000).toISOString(), "queued-dead");
+    noDispatchDb.close();
+    const abandoned = settleUnknownJob(workspace, "queued-dead", { disposition: "not-dispatched" });
+    assert.equal(abandoned.job.status, "abandoned");
+    assert.equal(abandoned.job.settlement.evidence, "SQLite proves no worker generation claimed the job.");
   } finally {
     cleanup();
   }
@@ -391,7 +599,8 @@ test("native operations and session ownership are idempotent and generation fenc
     const attached = attachSession(workspace, "session-1");
     assert.deepEqual(attachSession(workspace, "session-1"), attached);
     assert.deepEqual(getSessionOwner(workspace, "session-1"), attached);
-    const record = admission(workspace, { ownerSessionId: "session-1", ownerSessionGeneration: attached.generation });
+    const granted = grantWorktree(workspace, "session-1", "read-only");
+    const record = admission(workspace, { ownerSessionId: "session-1", ownerSessionGeneration: attached.generation, grantGeneration: granted.grant.grantGeneration });
     admitJob(workspace, record);
     const claim = claimJob(workspace, "job-1", "worker-1");
     updateJob(workspace, "job-1", { threadId: "thread-1", turnId: "turn-1" }, { ownerId: "worker-1", ownerGeneration: claim.ownerGeneration });
@@ -409,13 +618,127 @@ test("native operations and session ownership are idempotent and generation fenc
     assert.equal(detachSession(workspace, "session-1").detachedJobs, 1);
     const detached = getSessionOwner(workspace, "session-1");
     assert.ok(detached.detachedAt);
-    assert.throws(() => admitJob(workspace, admission(workspace, { id: "job-2", requestId: "request-2", taskKey: "task-2", ownerSessionId: "session-1", ownerSessionGeneration: attached.generation })), /stale or detached/);
+    assert.throws(() => admitJob(workspace, admission(workspace, { id: "job-2", requestId: "request-2", taskKey: "task-2", ownerSessionId: "session-1", ownerSessionGeneration: attached.generation, grantGeneration: granted.grant.grantGeneration })), /stale or detached/);
     const reattached = attachSession(workspace, "session-1");
     assert.equal(reattached.generation, attached.generation + 1);
     assert.equal(getJob(workspace, "job-1").sessionDetached, true);
-    const replay = admitJob(workspace, admission(workspace, { id: "different-retry-id", ownerSessionId: "session-1", ownerSessionGeneration: reattached.generation }));
+    const replay = admitJob(workspace, admission(workspace, { id: "different-retry-id", ownerSessionId: "session-1", ownerSessionGeneration: reattached.generation, grantGeneration: granted.grant.grantGeneration }));
     assert.equal(replay.created, false);
     assert.equal(replay.job.id, "job-1");
+  } finally {
+    cleanup();
+  }
+});
+
+test("an unauthorized grant lookup does not register or migrate its target worktree", () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    const sessionId = "ungranted-session";
+    attachSession(workspace, sessionId);
+    const legacyDir = legacyStateDir(workspace);
+    fs.mkdirSync(legacyDir, { recursive: true });
+    const legacyFile = path.join(legacyDir, "state.json");
+    fs.writeFileSync(legacyFile, JSON.stringify({ config: { stopReviewGate: true }, jobs: [] }));
+
+    assert.equal(getWorktreeGrant(workspace, sessionId), null);
+    assert.equal(fs.existsSync(legacyFile), true);
+    const db = new DatabaseSync(resolveStateFile(workspace));
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM worktrees").get().count, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM worktree_migrations").get().count, 0);
+    db.close();
+  } finally {
+    cleanup();
+  }
+});
+
+test("coordinator discovery is grant scoped, paginated, and promotes stale exact gets to unknown", () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    const sessionId = "coordinator-session";
+    const owner = attachSession(workspace, sessionId);
+    const grant = grantWorktree(workspace, sessionId, "read-only");
+    const admit = (id, taskKey) => admitJob(workspace, admission(workspace, {
+      id,
+      requestId: `${id}-request`,
+      taskKey,
+      ownerSessionId: sessionId,
+      ownerSessionGeneration: owner.generation,
+      grantGeneration: grant.grant.grantGeneration
+    }));
+
+    admit("coordinator-unknown", "task-unknown");
+    claimJob(workspace, "coordinator-unknown", "unknown-worker");
+    const db = new DatabaseSync(resolveStateFile(workspace));
+    db.prepare("UPDATE jobs SET heartbeat_at=? WHERE id=?").run(Date.now() - 31_000, "coordinator-unknown");
+    db.close();
+
+    admit("coordinator-unread", "task-unread");
+    const unreadClaim = claimJob(workspace, "coordinator-unread", "unread-worker");
+    updateJob(workspace, "coordinator-unread", { status: "completed", result: "synthetic" }, { ownerId: "unread-worker", ownerGeneration: unreadClaim.ownerGeneration });
+
+    admit("coordinator-acked", "task-acked");
+    const ackedClaim = claimJob(workspace, "coordinator-acked", "acked-worker");
+    updateJob(workspace, "coordinator-acked", { status: "completed", result: "synthetic" }, { ownerId: "acked-worker", ownerGeneration: ackedClaim.ownerGeneration });
+    assert.equal(acknowledgeCoordinatorJob(sessionId, "coordinator-acked").acknowledged, true);
+
+    assert.equal(getCoordinatorJob(sessionId, "coordinator-unknown").status, "unknown");
+    const first = listCoordinatorJobs(sessionId, { limit: 1 });
+    assert.deepEqual(first.jobs.map((job) => job.id), ["coordinator-unknown"]);
+    assert.ok(first.nextCursor);
+    const second = listCoordinatorJobs(sessionId, { limit: 1, cursor: first.nextCursor });
+    assert.deepEqual(second.jobs.map((job) => job.id), ["coordinator-unread"]);
+    const third = listCoordinatorJobs(sessionId, { limit: 1, cursor: second.nextCursor });
+    assert.deepEqual(third.jobs.map((job) => job.id), ["coordinator-acked"]);
+    assert.equal(third.nextCursor, null);
+
+    attachSession(workspace, "ungranted-coordinator");
+    assert.deepEqual(listCoordinatorJobs("ungranted-coordinator"), { jobs: [], nextCursor: null });
+    assert.equal(getCoordinatorJob("ungranted-coordinator", "coordinator-unread"), null);
+  } finally {
+    cleanup();
+  }
+});
+
+test("coordinator keyset pagination keeps same-tier rows visible as progress updates", () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    const sessionId = "pagination-session";
+    const owner = attachSession(workspace, sessionId);
+    const grant = grantWorktree(workspace, sessionId, "read-only");
+    const workers = new Map();
+    for (let index = 1; index <= 3; index += 1) {
+      const id = `paging-job-${index}`;
+      admitJob(workspace, admission(workspace, {
+        id,
+        requestId: `${id}-request`,
+        taskKey: `${id}-task`,
+        ownerSessionId: sessionId,
+        ownerSessionGeneration: owner.generation,
+        grantGeneration: grant.grant.grantGeneration
+      }));
+      const claim = claimJob(workspace, id, `${id}-worker`);
+      workers.set(id, claim.ownerGeneration);
+      updateJob(workspace, id, { phase: "running", progress: "started" }, { ownerId: `${id}-worker`, ownerGeneration: claim.ownerGeneration });
+    }
+
+    const first = listCoordinatorJobs(sessionId, { limit: 1 });
+    assert.equal(first.jobs.length, 1);
+    const seen = new Set(first.jobs.map((job) => job.id));
+    for (const [id, generation] of workers) {
+      if (seen.has(id)) continue;
+      updateJob(workspace, id, { progress: "changed after the first page" }, { ownerId: `${id}-worker`, ownerGeneration: generation });
+    }
+
+    let cursor = first.nextCursor;
+    while (cursor) {
+      const page = listCoordinatorJobs(sessionId, { limit: 1, cursor });
+      for (const job of page.jobs) seen.add(job.id);
+      cursor = page.nextCursor;
+    }
+    assert.deepEqual([...seen].sort(), ["paging-job-1", "paging-job-2", "paging-job-3"]);
   } finally {
     cleanup();
   }
@@ -454,13 +777,14 @@ test("broker startup metadata uses SQLite leases and compare-and-swap without ki
   const cleanup = usePluginData();
   try {
     const workspace = cleanup.workspace();
-    const stateDir = resolveStateDir(workspace);
+    const stateDir = legacyStateDir(workspace);
     fs.mkdirSync(stateDir, { recursive: true });
     fs.writeFileSync(path.join(stateDir, "state.json"), JSON.stringify({ config: {}, jobs: [] }));
     fs.writeFileSync(path.join(stateDir, "broker.json"), JSON.stringify({ endpoint: "/tmp/legacy.sock", pidFile: "/tmp/legacy.pid", logFile: "/tmp/legacy.log", sessionDir: "/tmp/legacy", pid: 999999 }));
     assert.equal(getBrokerSession(workspace).state, "legacy");
     assert.equal(getBrokerSession(workspace).endpoint, "/tmp/legacy.sock");
-    const first = beginBrokerStartup(workspace, { ownerId: "startup-1" });
+    const priorBroker = getBrokerSession(workspace);
+    const first = beginBrokerStartup(workspace, { ownerId: "startup-1", expectedEpoch: priorBroker.epoch });
     assert.equal(first.claimed, true);
     const competing = beginBrokerStartup(workspace, { ownerId: "startup-2" });
     assert.equal(competing.claimed, false);
@@ -471,11 +795,19 @@ test("broker startup metadata uses SQLite leases and compare-and-swap without ki
     }).published, true);
     assert.equal(getBrokerSession(workspace).session.endpoint, "/tmp/synthetic.sock");
     assert.equal(heartbeatBrokerSession(workspace, first), true);
+    const expireDb = new DatabaseSync(resolveStateFile(workspace));
+    expireDb.prepare("UPDATE broker_sessions SET lease_until=0 WHERE worktree_id=?").run(getWorktreeIdentity(workspace).worktreeId);
+    expireDb.close();
+    assert.equal(beginBrokerStartup(workspace, { ownerId: "startup-wrong-epoch" }).claimed, false);
+    const replacement = beginBrokerStartup(workspace, { ownerId: "startup-2", expectedEpoch: first.epoch });
+    assert.equal(replacement.claimed, true);
+    assert.equal(replacement.generation, first.generation + 1);
+    assert.equal(clearBrokerSession(workspace, first), false);
     assert.equal(clearBrokerSession(workspace, { ownerId: "startup-2", epoch: first.epoch, generation: first.generation }), false);
     assert.equal(abandonBrokerStartup(workspace, first), false);
-    assert.equal(clearBrokerSession(workspace, first), true);
+    assert.equal(clearBrokerSession(workspace, replacement), true);
     assert.equal(getBrokerSession(workspace), null);
-    assert.equal(fs.existsSync(path.join(stateDir, "state-json-backup", "broker.json")), true);
+    assert.equal(fs.existsSync(path.join(resolveStateDir(workspace), "legacy-backups", getWorktreeIdentity(workspace).worktreeId, "state-json-backup", "broker.json")), true);
   } finally {
     cleanup();
   }
@@ -508,7 +840,11 @@ test("retention deletes only validated eligible job logs and preserves protected
   try {
     const workspace = cleanup.workspace();
     const jobsDir = resolveJobsDir(workspace);
-    fs.mkdirSync(jobsDir, { recursive: true });
+    const jobsRoot = path.dirname(jobsDir);
+    fs.mkdirSync(jobsRoot, { recursive: true, mode: 0o700 });
+    fs.chmodSync(jobsRoot, 0o700);
+    fs.mkdirSync(jobsDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(jobsDir, 0o700);
     for (let index = 0; index < 51; index += 1) {
       const id = `terminal-${index}`;
       const logFile = path.join(jobsDir, `${id}.log`);

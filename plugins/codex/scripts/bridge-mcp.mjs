@@ -3,18 +3,19 @@
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { cancelExactJob, enqueueDelegatedTask } from "./codex-companion.mjs";
+import { cancelExactJob, enqueueDelegatedTask, reconcileExactJob } from "./codex-companion.mjs";
 import { steerAppServerTurn } from "./lib/codex.mjs";
-import { ensureGitRepository } from "./lib/git.mjs";
 import { runCommandChecked } from "./lib/process.mjs";
 import {
-  acknowledgeJob,
+  acknowledgeCoordinatorJob,
   beginJobOperation,
   completeJobOperation,
-  getJob,
+  getCoordinatorJob,
   getSessionOwner,
-  listJobs,
-  resolveJobLogFile
+  getWorktreeGrant,
+  listCoordinatorJobs,
+  listWorktreeGrants,
+  resolveStoredJobLogFile
 } from "./lib/state.mjs";
 
 const MAX_MESSAGE_BYTES = 128 * 1024;
@@ -30,17 +31,20 @@ const prompt = { type: "string", minLength: 1, maxLength: 32_000, pattern: "\\S"
 const permissionProfile = { type: "string", enum: ["read-only", "workspace-write"] };
 const jobId = { ...id, description: "Exact bridge job ID." };
 const logPageBytes = 8192;
+const page = { cursor: { type: "string", minLength: 1, maxLength: 512 },
+  limit: { type: "integer", minimum: 1, maximum: 25 } };
 
 function tool(name, description, required, properties) {
   return { name, description, inputSchema: { type: "object", properties, required, additionalProperties: false } };
 }
 
 const tools = [
-  tool("start", "Start one authorized Codex job in this worktree. Retry with the identical request ID and arguments after a lost reply.",
+  tool("start", "Start one Codex job in an explicitly authorized worktree. Retry with the identical request ID and arguments after a lost reply.",
     ["requestId", "worktree", "taskKey", "role", "permissionProfile", "prompt"],
     { requestId: id, worktree: { type: "string", minLength: 1, maxLength: 4096 },
       taskKey: id, role: id, permissionProfile, prompt }),
-  tool("list", "List up to eight jobs owned by this Claude session.", [], {}),
+  tool("worktrees", "List worktrees explicitly authorized for this Claude session.", [], page),
+  tool("list", "List scoped jobs, with unresolved and unread jobs first. Use nextCursor to continue.", [], page),
   tool("get", "Get compact status for an exact job.", ["jobId"], { jobId }),
   tool("wait", "Wait briefly for an exact job to leave the active state.", ["jobId"],
     { jobId, timeoutMs: { type: "integer", minimum: 0, maximum: MAX_WAIT_MS } }),
@@ -49,6 +53,7 @@ const tools = [
   tool("ack", "Acknowledge receipt of a terminal result.", ["jobId"], { jobId }),
   tool("resume", "Start a new turn on this job's exact terminal thread, with its existing permissions.",
     ["jobId", "requestId", "prompt"], { jobId, requestId: id, prompt }),
+  tool("reconcile", "Recover an unknown job from exact native terminal evidence without starting a turn.", ["jobId"], { jobId }),
   tool("steer", "Send one steer request to this job's exact active turn.",
     ["jobId", "operationId", "prompt"], { jobId, operationId: id, prompt }),
   tool("cancel", "Request interruption of this exact job. The native terminal outcome may arrive later.",
@@ -82,30 +87,37 @@ function assertArguments(definition, args) {
   }
 }
 
-function workspaceIdentity() {
-  const worktreeRoot = fs.realpathSync(ensureGitRepository(process.cwd()));
-  const git = (...args) => runCommandChecked("git", args, { cwd: worktreeRoot, shell: false }).stdout.trim();
+function sourceCut(worktreeRoot) {
+  const git = (...args) => runCommandChecked("git", ["-c", "core.fsmonitor=false", ...args], { cwd: worktreeRoot, shell: false }).stdout.trim();
   return {
-    worktreeRoot,
-    repositoryRoot: fs.realpathSync(git("rev-parse", "--path-format=absolute", "--git-common-dir")),
-    sourceCut: () => ({
-      head: git("rev-parse", "--verify", "HEAD"),
-      dirty: Boolean(git("status", "--porcelain", "--untracked-files=normal"))
-    })
+    head: git("rev-parse", "--verify", "HEAD"),
+    dirty: Boolean(git("status", "--porcelain", "--untracked-files=normal"))
   };
 }
 
-function checkWorktree(input, worktreeRoot) {
+function authorizedWorktree(input, ownerSessionId, expectedWorktreeId = null) {
   if (!path.isAbsolute(input) || input.split(/[\\/]/).includes("..")) {
-    throw new InputError("Supply the absolute root of this worktree.");
+    throw new InputError("Supply the absolute root of an authorized worktree.");
   }
-  let resolved;
+  let worktreeRoot;
+  let scope;
   try {
-    resolved = fs.realpathSync(input);
+    worktreeRoot = fs.realpathSync(input);
+    scope = getWorktreeGrant(worktreeRoot, ownerSessionId);
   } catch {
-    throw new InputError("The requested worktree is unavailable.");
+    // Invalid paths and registrations have the same externally visible outcome.
   }
-  if (resolved !== worktreeRoot) throw new InputError("The requested path is outside this worktree.");
+  if (!scope || (expectedWorktreeId && scope.worktreeId !== expectedWorktreeId)) {
+    throw new InputError("No current grant for this worktree incarnation.");
+  }
+  return { ...scope, worktreeRoot };
+}
+
+function requireWritePermission(scope, profile) {
+  if (profile === "workspace-write" && (scope.grant.permissionProfile !== "workspace-write" ||
+      process.env.CODEX_COMPANION_ALLOW_WRITE !== "1")) {
+    throw new InputError("Workspace writes require an operator grant and a write-enabled Claude launch.");
+  }
 }
 
 function active(job) {
@@ -113,17 +125,24 @@ function active(job) {
 }
 
 function terminal(job) {
-  return ["completed", "failed", "cancelled", "interrupted"].includes(job.status);
+  return ["completed", "failed", "cancelled", "interrupted", "abandoned", "not-dispatched"].includes(job.status);
 }
 
 function compact(job) {
   return {
     jobId: job.id,
     status: job.status,
+    repositoryId: job.repositoryId,
+    worktreeId: job.worktreeId,
+    worktree: job.workspaceRoot,
+    taskKey: job.taskKey ?? null,
+    role: job.role ?? null,
     threadId: job.threadId ?? null,
     turnId: job.turnId ?? null,
     ...(job.sourceCut ? { sourceCut: job.sourceCut } : {}),
+    ...(job.settlement ? { disposition: job.settlement.disposition } : {}),
     ...((job.sessionDetached || job.ownerDetached) ? { detached: true } : {}),
+    ...(job.staleWorktreeIncarnation ? { staleWorktree: true } : {}),
     ...(job.acknowledgedAt ? { acknowledged: true } : {}),
     ...(job.cancelRequestedAt && active(job) ? { cancelPending: true } : {})
   };
@@ -150,17 +169,19 @@ function resultView(job) {
   };
 }
 
-function readLogPage(worktreeRoot, job, offset) {
-  if (!job.logFile || job.logFile !== resolveJobLogFile(worktreeRoot, job.id)) {
+function readLogPage(job, offset) {
+  const logFile = resolveStoredJobLogFile(job);
+  if (!logFile) {
     throw new InputError("No accessible log for this job.");
   }
   // Reject symlinks before opening and check the open descriptor is a regular file.
-  const stat = fs.lstatSync(job.logFile);
+  const stat = fs.lstatSync(logFile);
   if (!stat.isFile() || stat.nlink !== 1) throw new InputError("Log path is not a private regular file.");
-  const fd = fs.openSync(job.logFile, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  const fd = fs.openSync(logFile, flags);
   try {
     const opened = fs.fstatSync(fd);
-    if (!opened.isFile() || opened.ino !== stat.ino || opened.dev !== stat.dev) {
+    if (!opened.isFile() || opened.nlink !== 1 || opened.ino !== stat.ino || opened.dev !== stat.dev) {
       throw new InputError("Log changed while being opened.");
     }
     const buffer = Buffer.alloc(logPageBytes);
@@ -182,47 +203,49 @@ async function callTool(name, args) {
   if (!ownerSessionId || !new RegExp(IDENTIFIER).test(ownerSessionId) || ownerSessionId.length > 128) {
     throw new InputError("Start this server from an identified Claude Code session.");
   }
-  const { worktreeRoot, repositoryRoot, sourceCut } = workspaceIdentity();
+  const launchCwd = process.cwd();
   function checkSession() {
-    const owner = getSessionOwner(worktreeRoot, ownerSessionId);
+    const owner = getSessionOwner(launchCwd, ownerSessionId);
     if (!owner || owner.detachedAt || (ownerGeneration !== undefined && ownerGeneration !== owner.generation)) {
       throw new InputError("The bridge session is detached. Restart Claude Code with the original explicit session ID.");
     }
     ownerGeneration = owner.generation;
   }
   checkSession();
-  const owned = (job) => job?.sessionId === ownerSessionId && Boolean(job.requestId);
   const readOwned = () => {
     checkSession();
-    const job = getJob(worktreeRoot, args.jobId);
-    if (!owned(job)) throw new InputError("Job unavailable for this session and worktree.");
+    const job = getCoordinatorJob(ownerSessionId, args.jobId);
+    if (!job) throw new InputError("Job unavailable for this session and its grants.");
     return job;
   };
-  const submit = (fields) => {
+  const submit = (scope, fields) => {
+    requireWritePermission(scope, fields.permissionProfile);
     const result = enqueueDelegatedTask({
-      worktreeRoot, repositoryRoot, ownerSessionId, ownerSessionGeneration: ownerGeneration,
-      sourceCut: sourceCut(), ...fields
+      ...fields, worktreeRoot: scope.worktreeRoot, worktreeId: scope.worktreeId,
+      repositoryId: scope.repositoryId, grantGeneration: scope.grant.grantGeneration,
+      ownerSessionId, ownerSessionGeneration: ownerGeneration,
+      sourceCut: sourceCut(scope.worktreeRoot)
     });
-    if (result.activeKey || !owned(result.job)) {
+    if (result.activeKey || result.job?.sessionId !== ownerSessionId) {
       throw new InputError("The requested execution key or request identity is already reserved.");
     }
     return { ...compact(result.job), admitted: result.created };
   };
+  if (name === "worktrees") return listWorktreeGrants(ownerSessionId, { ...args, limit: args.limit ?? 12 });
   if (name === "list") {
-    return { jobs: listJobs(worktreeRoot).filter(owned).slice(0, 8).map(compact) };
+    const result = listCoordinatorJobs(ownerSessionId, { ...args, limit: args.limit ?? 12 });
+    return { jobs: result.jobs.map(compact), nextCursor: result.nextCursor };
   }
   if (name === "start") {
-    checkWorktree(args.worktree, worktreeRoot);
-    if (args.permissionProfile === "workspace-write" && process.env.CODEX_COMPANION_ALLOW_WRITE !== "1") {
-      throw new InputError("This MCP server was launched without workspace-write permission.");
-    }
     if (args.role === "reviewer" && args.permissionProfile !== "read-only") {
       throw new InputError("The reviewer role requires read-only permission.");
     }
-    return submit(args);
+    return submit(authorizedWorktree(args.worktree, ownerSessionId), args);
   }
 
   let job = readOwned();
+  const worktreeRoot = job.workspaceRoot;
+  const liveScope = () => authorizedWorktree(worktreeRoot, ownerSessionId, job.worktreeId);
   switch (name) {
     case "get":
       return compact(job);
@@ -238,26 +261,31 @@ async function callTool(name, args) {
     }
     case "ack":
       if (!terminal(job)) throw new InputError("Only terminal results can be acknowledged.");
-      acknowledgeJob(worktreeRoot, job.id, { requestId: job.requestId });
-      return compact(readOwned());
+      return compact(acknowledgeCoordinatorJob(ownerSessionId, job.id).job ?? readOwned());
     case "resume":
-      if (!terminal(job) || !job.threadId) throw new InputError("A known terminal thread is required.");
-      if (job.permissionProfile === "workspace-write" && process.env.CODEX_COMPANION_ALLOW_WRITE !== "1") {
-        throw new InputError("This MCP server was launched without workspace-write permission.");
+      if (!terminal(job) || job.status === "abandoned" || !job.threadId) {
+        throw new InputError("A known terminal thread is required.");
       }
-      return submit({
+      return submit(liveScope(), {
         requestId: args.requestId, prompt: args.prompt, taskKey: job.taskKey, role: job.role,
         permissionProfile: job.permissionProfile, resumeFromJobId: job.id, resumeThreadId: job.threadId
       });
+    case "reconcile": {
+      liveScope();
+      const resolved = await reconcileExactJob(worktreeRoot, job.id, () => {
+        checkSession();
+        liveScope();
+      });
+      return resolved.status === "unknown" ? resultView(resolved) : compact(resolved);
+    }
     case "cancel": {
+      liveScope();
       const result = await cancelExactJob(worktreeRoot, job.id, args.operationId);
       const interrupt = typeof result.operationOutcome === "string" ? result.operationOutcome : null;
       return { ...compact(result.job), interrupt };
     }
     case "steer": {
-      if (job.permissionProfile === "workspace-write" && process.env.CODEX_COMPANION_ALLOW_WRITE !== "1") {
-        throw new InputError("This MCP server was launched without workspace-write permission.");
-      }
+      requireWritePermission(liveScope(), job.permissionProfile);
       const intent = beginJobOperation(worktreeRoot, job.id, args.operationId, "steer", args.prompt);
       if (!intent.operation) throw new InputError("An exact active turn is required.");
       if (!intent.started) return { ...compact(readOwned()), steer: intent.operation.outcome ?? "unknown" };
@@ -275,7 +303,7 @@ async function callTool(name, args) {
       return { ...compact(readOwned()), steer: "accepted" };
     }
     case "read_log":
-      return readLogPage(worktreeRoot, job, args.offset);
+      return readLogPage(job, args.offset);
   }
 }
 

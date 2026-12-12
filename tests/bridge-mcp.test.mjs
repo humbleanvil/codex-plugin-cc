@@ -10,7 +10,11 @@ import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 
 const server = fileURLToPath(new URL("../plugins/codex/scripts/bridge-mcp.mjs", import.meta.url));
+const stateModule = new URL("../plugins/codex/scripts/lib/state.mjs", import.meta.url);
+const trackedModule = new URL("../plugins/codex/scripts/lib/tracked-jobs.mjs", import.meta.url);
+const nativeModule = new URL("../plugins/codex/scripts/lib/codex.mjs", import.meta.url);
 const brokerModule = new URL("../plugins/codex/scripts/lib/broker-lifecycle.mjs", import.meta.url);
+const companion = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 const hook = fileURLToPath(new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url));
 
 function checkedGit(cwd, ...args) {
@@ -18,19 +22,24 @@ function checkedGit(cwd, ...args) {
   assert.equal(result.status, 0, result.stderr);
 }
 
-function fixture(t, behavior) {
+function fixture(t, behavior, isolatedNative = false) {
   const root = fs.realpathSync(makeTempDir("codex-bridge-test-"));
   const repo = fs.mkdtempSync(path.join(root, "repo-"));
   const binDir = fs.mkdtempSync(path.join(root, "bin-"));
   const stateDir = fs.mkdtempSync(path.join(root, "data-"));
   const other = path.join(root, "other");
+  const unrelated = path.join(root, "unrelated");
+  fs.mkdirSync(unrelated);
   initGitRepo(repo);
   checkedGit(repo, "commit", "--allow-empty", "-m", "baseline");
   checkedGit(repo, "worktree", "add", "-b", "other", other);
+  initGitRepo(unrelated);
+  checkedGit(unrelated, "commit", "--allow-empty", "-m", "unrelated baseline");
   installFakeCodex(binDir, behavior);
   const env = {
     ...buildEnv(binDir),
-    CLAUDE_PLUGIN_DATA: stateDir,
+    CODEX_COMPANION_STATE_DIR: stateDir,
+    FAKE_CODEX_PER_WORKTREE: isolatedNative ? "1" : "0",
     CLAUDE_CODE_SESSION_ID: "session-a",
     CODEX_COMPANION_ALLOW_WRITE: "0",
     CODEX_HOME: fs.mkdtempSync(path.join(root, "native-"))
@@ -44,6 +53,31 @@ function fixture(t, behavior) {
     });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim();
+  }
+
+  function grant(cwd = repo, session = "session-a", profile = "read-only") {
+    const result = run(process.execPath, [companion, "grant-worktree", "--cwd", cwd,
+      "--session", session, "--profile", profile, "--json"], { cwd: repo, env });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  }
+
+  function shutdown(cwd) {
+    const cleanup = run(process.execPath, ["--input-type=module", "-e", `
+      import { setTimeout as delay } from "node:timers/promises";
+      import { loadBrokerSession, sendBrokerShutdown } from ${JSON.stringify(brokerModule.href)};
+      const cwd = process.cwd();
+      const session = loadBrokerSession(cwd);
+      if (session) {
+        if (!await sendBrokerShutdown(session.endpoint, session.epoch)) throw Error("No broker shutdown acknowledgement");
+        const deadline = Date.now() + 3000;
+        while (loadBrokerSession(cwd)?.epoch === session.epoch) {
+          if (Date.now() >= deadline) throw Error("Broker did not clear its exact lease");
+          await delay(50);
+        }
+      }
+    `], { cwd, env });
+    assert.equal(cleanup.status, 0, cleanup.stderr);
   }
 
   async function connect(cwd = repo, session = "session-a", allowWrite = "0") {
@@ -94,19 +128,16 @@ function fixture(t, behavior) {
     };
   }
 
-  t.after(() => {
-    for (const child of clients) child.kill();
-    for (const cwd of [repo, other]) {
-      const cleanup = run(process.execPath, ["--input-type=module", "-e", `
-        import { loadBrokerSession, sendBrokerShutdown } from ${JSON.stringify(brokerModule.href)};
-        const session = loadBrokerSession(process.cwd());
-        if (session) await sendBrokerShutdown(session.endpoint, session.epoch);
-      `], { cwd, env });
-      assert.equal(cleanup.status, 0, cleanup.stderr);
-    }
-    fs.rmSync(root, { force: true, recursive: true });
+  t.after(async () => {
+    await Promise.all([...clients].map(child => new Promise(resolve => {
+      if (child.exitCode !== null || child.signalCode !== null) return resolve();
+      child.once("close", resolve);
+      child.kill();
+    })));
+    for (const cwd of [repo, other, unrelated]) if (fs.existsSync(cwd)) shutdown(cwd);
+    fs.rmSync(root, { force: true, recursive: true, maxRetries: 3, retryDelay: 100 });
   });
-  return { root, repo, other, stateDir, lifecycle, connect, fakeStateFile: path.join(binDir, "fake-codex-state.json") };
+  return { root, repo, other, unrelated, stateDir, lifecycle, connect, grant, shutdown, env, fakeStateFile: path.join(binDir, "fake-codex-state.json") };
 }
 
 const start = (worktree, overrides = {}) => ({
@@ -121,8 +152,9 @@ async function data(client, name, args) {
 }
 
 test("structured delegation survives a lost client reply, compaction and exact resume", { timeout: 25_000 }, async (t) => {
-  const { repo, connect, lifecycle } = fixture(t);
+  const { repo, connect, lifecycle, grant } = fixture(t);
   lifecycle("SessionStart");
+  grant();
   const original = await connect();
   original.sendAndDisconnect("start", start(repo));
   const observer = await connect();
@@ -170,14 +202,16 @@ test("structured delegation survives a lost client reply, compaction and exact r
 });
 
 test("MCP rejects scope escape, privilege escalation and another session's job", { timeout: 15_000 }, async (t) => {
-  const { root, repo, other, stateDir, connect, lifecycle } = fixture(t);
+  const { root, repo, other, unrelated, stateDir, connect, lifecycle, grant } = fixture(t);
   const outside = path.join(repo, "outside");
   fs.symlinkSync(other, outside, "dir");
   lifecycle("SessionStart");
+  grant();
   lifecycle("SessionStart", repo, "session-b");
+  grant(repo, "session-b");
   lifecycle("SessionStart", other);
   const owner = await connect();
-  for (const worktree of [other, outside, path.join(repo, "..") + "/../", "relative"]) {
+  for (const worktree of [other, unrelated, outside, path.join(repo, "..") + "/../", "relative"]) {
     assert.equal((await owner.call("start", start(worktree))).isError, true);
   }
   assert.equal((await owner.call("start", start(repo, { permissionProfile: "workspace-write" }))).isError, true);
@@ -188,12 +222,12 @@ test("MCP rejects scope escape, privilege escalation and another session's job",
 
   const job = await data(owner, "start", start(repo));
   const otherSession = await connect(repo, "session-b");
-  const otherWorktree = await connect(other);
-  for (const client of [otherSession, otherWorktree]) {
-    assert.deepEqual((await data(client, "list", {})).jobs, []);
-    assert.equal((await client.call("get", { jobId: job.jobId })).isError, true);
-    assert.equal((await client.call("cancel", { jobId: job.jobId, operationId: "cancel-1" })).isError, true);
-  }
+  const sameCoordinatorElsewhere = await connect(other);
+  assert.deepEqual((await data(otherSession, "list", {})).jobs, []);
+  assert.equal((await otherSession.call("get", { jobId: job.jobId })).isError, true);
+  assert.equal((await otherSession.call("cancel", { jobId: job.jobId, operationId: "cancel-1" })).isError, true);
+  assert.equal((await data(sameCoordinatorElsewhere, "get", { jobId: job.jobId })).jobId, job.jobId);
+  assert.equal((await sameCoordinatorElsewhere.call("start", start(other))).isError, true);
   assert.equal((await data(owner, "wait", { jobId: job.jobId, timeoutMs: 8000 })).status, "completed");
   const log = fs.readdirSync(stateDir, { recursive: true })
     .find((entry) => path.basename(entry) === `${job.jobId}.log`);
@@ -210,8 +244,9 @@ test("MCP rejects scope escape, privilege escalation and another session's job",
 });
 
 test("concurrent MCP admission and exact controls replay only their durable result", { timeout: 15_000 }, async (t) => {
-  const { repo, connect, lifecycle } = fixture(t, "interruptible-slow-task");
+  const { repo, connect, lifecycle, grant } = fixture(t, "interruptible-slow-task");
   lifecycle("SessionStart");
+  grant();
   const first = await connect();
   const second = await connect();
   const starts = await Promise.all([
@@ -244,8 +279,9 @@ test("concurrent MCP admission and exact controls replay only their durable resu
 });
 
 test("provider text stays in explicit result reads and cannot dispatch from a hook", { timeout: 15_000 }, async (t) => {
-  const { repo, connect, lifecycle } = fixture(t, "provider-injection-text");
+  const { repo, connect, lifecycle, grant } = fixture(t, "provider-injection-text");
   lifecycle("SessionStart");
+  grant();
   const client = await connect();
   const { jobId } = await data(client, "start", start(repo));
   assert.equal((await data(client, "wait", { jobId, timeoutMs: 8000 })).status, "completed");
@@ -265,8 +301,9 @@ test("provider text stays in explicit result reads and cannot dispatch from a ho
 });
 
 test("cancel before native IDs can retry once the exact turn becomes available", { timeout: 15_000 }, async (t) => {
-  const { repo, connect, lifecycle, fakeStateFile } = fixture(t, "delayed-interruptible-turn-reply");
+  const { repo, connect, lifecycle, fakeStateFile, grant } = fixture(t, "delayed-interruptible-turn-reply");
   lifecycle("SessionStart");
+  grant();
   const client = await connect();
   const { jobId } = await data(client, "start", start(repo));
 
@@ -304,3 +341,203 @@ test("cancel before native IDs can retry once the exact turn becomes available",
     threadId: nativeTurn.threadId, turnId: nativeTurn.turnId
   });
 });
+
+test("shared store scopes writer exclusion while separately granted brokers make progress", { timeout: 30_000 }, async (t) => {
+  const { repo, other, unrelated, connect, lifecycle, grant } = fixture(t, "interruptible-slow-task", true);
+  lifecycle("SessionStart");
+  for (const cwd of [repo, other, unrelated]) grant(cwd, "session-a", "workspace-write");
+  const owner = await connect(repo, "session-a", "1");
+  const writable = { role: "implementer", permissionProfile: "workspace-write", taskKey: "alpha" };
+  const main = await data(owner, "start", start(repo, { ...writable, requestId: "main" }));
+  assert.equal((await owner.call("start", start(other, {
+    ...writable, requestId: "same-task", role: "another-writer"
+  }))).isError, true);
+  assert.equal((await owner.call("start", start(repo, {
+    ...writable, requestId: "same-worktree", taskKey: "beta"
+  }))).isError, true);
+
+  const [sibling, separate] = await Promise.all([
+    data(owner, "start", start(other, { ...writable, requestId: "sibling", taskKey: "beta" })),
+    data(owner, "start", start(unrelated, { ...writable, requestId: "separate" }))
+  ]);
+  const jobs = [main, sibling, separate];
+  const activeDeadline = Date.now() + 4000;
+  let active;
+  do {
+    active = await Promise.all(jobs.map(job => data(owner, "get", { jobId: job.jobId })));
+    if (active.every(job => job.status === "running" && job.turnId)) break;
+    await delay(50);
+  } while (Date.now() < activeDeadline);
+  assert.ok(active.every(job => job.status === "running" && job.turnId),
+    "all three worktree brokers progressed to native turns concurrently");
+
+  let page = await data(owner, "list", { limit: 1 });
+  const discovered = [];
+  while (page.jobs.length) {
+    discovered.push(...page.jobs);
+    if (!page.nextCursor) break;
+    assert.ok(discovered.length < 4, "cursor advances");
+    page = await data(owner, "list", { limit: 1, cursor: page.nextCursor });
+  }
+  assert.deepEqual(new Set(discovered.map(j => j.jobId)), new Set([main.jobId, sibling.jobId, separate.jobId]));
+  assert.equal(new Set(discovered.map(j => j.worktreeId)).size, 3);
+  assert.equal(new Set(discovered.map(j => j.repositoryId)).size, 2);
+  assert.ok(discovered.every(j => j.role === "implementer" && j.taskKey));
+
+  for (const job of jobs) {
+    const outcome = await data(owner, "wait", { jobId: job.jobId, timeoutMs: 12000 });
+    assert.equal(outcome.status, "completed");
+    assert.ok(outcome.threadId && outcome.turnId);
+  }
+  const compact = lifecycle("PreCompact");
+  assert.match(compact, new RegExp(main.jobId));
+  assert.match(compact, new RegExp(sibling.jobId));
+  lifecycle("SessionEnd");
+  lifecycle("SessionStart");
+  const resumed = await connect(other, "session-a", "1");
+  for (const job of jobs) {
+    assert.equal((await data(resumed, "result", { jobId: job.jobId })).status, "completed");
+  }
+});
+
+test("a reused worktree path requires a new operator grant", { timeout: 20_000 }, async (t) => {
+  const { repo, other, connect, lifecycle, grant, shutdown } = fixture(t);
+  lifecycle("SessionStart");
+  grant(other);
+  const owner = await connect();
+  const original = await data(owner, "start", start(other));
+  assert.equal((await data(owner, "wait", { jobId: original.jobId, timeoutMs: 8000 })).status, "completed");
+  shutdown(other);
+  checkedGit(repo, "worktree", "remove", other);
+  checkedGit(repo, "worktree", "add", other, "other");
+  assert.equal((await owner.call("start", start(other, { requestId: "replacement" }))).isError, true);
+  assert.equal((await owner.call("resume", { jobId: original.jobId, requestId: "stale-resume", prompt: "Follow up." })).isError, true);
+  assert.equal((await data(owner, "result", { jobId: original.jobId })).status, "completed");
+  assert.equal((await data(owner, "ack", { jobId: original.jobId })).acknowledged, true);
+  grant(other);
+  const replacement = await data(owner, "start", start(other, { requestId: "replacement" }));
+  assert.notEqual(replacement.worktreeId, original.worktreeId);
+  assert.equal((await data(owner, "wait", { jobId: replacement.jobId, timeoutMs: 8000 })).status, "completed");
+});
+
+function simulation(cwd, env, source) {
+  return run(process.execPath, ["--input-type=module", "-e", `
+    import * as state from ${JSON.stringify(stateModule.href)};
+    const cwd = process.cwd();
+    const ownerSessionId = "session-a";
+    function admit(jobId) {
+      const session = state.getSessionOwner(cwd, ownerSessionId);
+      const scope = state.getWorktreeGrant(cwd, ownerSessionId);
+      return state.admitJob(cwd, {
+        requestId: jobId, taskKey: jobId, role: "reviewer", ownerSessionId,
+        ownerSessionGeneration: session.generation, worktreeRoot: cwd,
+        repositoryId: scope.repositoryId, worktreeId: scope.worktreeId,
+        grantGeneration: scope.grant.grantGeneration,
+        job: { id: jobId, workspaceRoot: cwd, sessionId: ownerSessionId, permissionProfile: "read-only", write: false },
+        request: { cwd, delegated: true, prompt: "Read synthetic input." }
+      }).job;
+    }
+    ${source}
+  `], { cwd, env });
+}
+
+function ageUnsettledJob(cwd, env, id) {
+  const result = run(process.execPath, ["--input-type=module", "-e", `
+    import { DatabaseSync } from "node:sqlite";
+    import { resolveStateFile } from ${JSON.stringify(stateModule.href)};
+    const db = new DatabaseSync(resolveStateFile(process.cwd()));
+    const older = Date.now() - 90_000;
+    const updated = db.prepare("UPDATE jobs SET updated_at = ?, heartbeat_at = ? WHERE id = ?")
+      .run(new Date(older).toISOString(), older, ${JSON.stringify(id)});
+    if (updated.changes !== 1) throw Error("Missing test job");
+    db.close();
+  `], { cwd, env });
+  assert.equal(result.status, 0, result.stderr);
+}
+
+test("unclaimed launch intent and older unread results survive paginated recovery", { timeout: 20_000 }, async (t) => {
+  const { repo, other, env, connect, lifecycle, grant, fakeStateFile } = fixture(t);
+  lifecycle("SessionStart");
+  grant();
+  grant(other);
+  const disappeared = simulation(repo, env, 'admit("before-spawn"); process.exit(73);');
+  assert.equal(disappeared.status, 73, disappeared.stderr);
+  ageUnsettledJob(repo, env, "before-spawn");
+  for (const cwd of [repo, other]) {
+    const seeded = simulation(cwd, env, `
+      for (let i = 0; i < 7; i++) {
+        const job = admit("unread-" + ${JSON.stringify(path.basename(cwd))} + "-" + i);
+        const ownerId = "fixture-worker-" + i;
+        const claim = state.claimJob(cwd, job.id, ownerId);
+        if (!claim.claimed) throw Error("Fixture claim failed");
+        state.updateJob(cwd, job.id, { status: "completed", completedAt: new Date().toISOString(),
+          result: { rawOutput: "retained fixture result" } }, { ownerId, ownerGeneration: claim.ownerGeneration });
+      }
+    `);
+    assert.equal(seeded.status, 0, seeded.stderr);
+  }
+  lifecycle("SessionEnd");
+  assert.match(lifecycle("SessionStart"), /before-spawn/);
+  const client = await connect(other);
+  let page = await data(client, "list", { limit: 3 });
+  assert.equal(page.jobs[0].jobId, "before-spawn");
+  assert.equal(page.jobs[0].status, "unknown");
+  const seen = new Set();
+  for (;;) {
+    for (const job of page.jobs) {
+      assert.ok(!seen.has(job.jobId), "cursor does not return the same job twice");
+      seen.add(job.jobId);
+    }
+    if (!page.nextCursor) break;
+    assert.ok(seen.size <= 15);
+    page = await data(client, "list", { limit: 3, cursor: page.nextCursor });
+  }
+  assert.equal(seen.size, 15);
+  const settled = await data(client, "reconcile", { jobId: "before-spawn" });
+  assert.equal(settled.disposition, "not-dispatched");
+  assert.equal(fs.existsSync(fakeStateFile), false);
+});
+
+for (const stage of ["native-start", "native-completion"]) {
+  test(`reconcile exact terminal outcome after worker exits at ${stage}`, { timeout: 20_000 }, async (t) => {
+    const { repo, env, connect, lifecycle, grant } = fixture(t, stage === "native-start" ? "interruptible-slow-task" : undefined);
+    lifecycle("SessionStart");
+    grant();
+    const jobId = `crash-${stage}`;
+    const crashed = simulation(repo, env, `
+      import { createJobProgressUpdater, runTrackedJob } from ${JSON.stringify(trackedModule.href)};
+      import { runAppServerTurn } from ${JSON.stringify(nativeModule.href)};
+      const job = admit(${JSON.stringify(jobId)});
+      const progress = createJobProgressUpdater(cwd, job.id);
+      await runTrackedJob(job, async () => {
+        const result = await runAppServerTurn(cwd, {
+          prompt: "Read a synthetic fixture.", sandbox: "read-only", persistThread: true,
+          durable: true, requireBroker: true, expectedWorkspace: cwd,
+          onProgress(event) {
+            progress(event);
+            if (${JSON.stringify(stage)} === "native-start" && event?.turnId) process.exit(74);
+          }
+        });
+        if (result.turn?.status !== "completed") throw Error("No native completion witness");
+        process.exit(75);
+      });
+    `);
+    assert.equal(crashed.status, stage === "native-start" ? 74 : 75, crashed.stderr);
+    ageUnsettledJob(repo, env, jobId);
+    const client = await connect();
+    const unknown = await data(client, "get", { jobId });
+    assert.equal(unknown.status, "unknown");
+    assert.ok(unknown.threadId && unknown.turnId);
+    const deadline = Date.now() + 10000;
+    let observed;
+    do {
+      observed = await data(client, "reconcile", { jobId });
+      if (observed.status === "unknown") await delay(350);
+    } while (observed.status === "unknown" && Date.now() < deadline);
+    assert.equal(observed.status, "completed");
+    assert.equal(observed.threadId, unknown.threadId);
+    assert.equal(observed.turnId, unknown.turnId);
+    assert.equal(observed.disposition, "native-terminal");
+    assert.match((await data(client, "result", { jobId })).modelOutput, /Handled the requested task/);
+  });
+}

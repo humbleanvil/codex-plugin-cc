@@ -52,6 +52,18 @@ const DEFAULT_CONTINUE_PROMPT =
   "Continue from the current thread state. Pick the next highest-value step and follow through until the task is resolved.";
 const EXTERNAL_AGENT_IMPORT_COMPLETED = "externalAgentConfig/import/completed";
 const EXTERNAL_AGENT_IMPORT_TIMEOUT_MS = 2 * 60 * 1000;
+const NATIVE_TERMINAL_READ_TIMEOUT_MS = 5_000;
+const NATIVE_TERMINAL_RESULT_MAX_BYTES = 64 * 1024;
+
+function requestWithTimeout(client, method, params, timeoutMs) {
+  let timer;
+  return Promise.race([
+    client.request(method, params),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timed out reading native ${method} state.`)), timeoutMs);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
 
 function cleanCodexStderr(stderr) {
   return stderr
@@ -676,7 +688,9 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
 async function withAppServer(cwd, fn, options = {}) {
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd);
+    client = await CodexAppServerClient.connect(cwd, {
+      workspaceBoundBroker: options.durable === true || options.requireBroker === true
+    });
     if (options.requireBroker && (client.transport !== "broker" || typeof client.brokerEpoch !== "string")) {
       throw new Error("This durable Codex task requires an authenticated shared broker connection.");
     }
@@ -684,9 +698,7 @@ async function withAppServer(cwd, fn, options = {}) {
     await client.close();
     return result;
   } catch (error) {
-    const brokerRequested = client?.transport === "broker" || Boolean(process.env[BROKER_ENDPOINT_ENV]);
     const shouldRetryDirect =
-      (!client && brokerRequested && (error?.code === "ENOENT" || error?.code === "ECONNREFUSED")) ||
       (client?.transport === "broker" && error?.rpcCode === BROKER_BUSY_RPC_CODE && !options.requireBroker);
 
     if (client) {
@@ -707,8 +719,8 @@ async function withAppServer(cwd, fn, options = {}) {
   }
 }
 
-async function withDirectAppServer(cwd, fn) {
-  const client = await CodexAppServerClient.connect(cwd, { disableBroker: true });
+async function withDirectAppServer(cwd, fn, options = {}) {
+  const client = await CodexAppServerClient.connect(cwd, { ...options, disableBroker: true });
   try {
     return await fn(client);
   } finally {
@@ -1106,7 +1118,11 @@ export async function interruptAppServerTurn(cwd, { threadId, turnId, expectedWo
 
   let client = null;
   try {
-    client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+    client = await CodexAppServerClient.connect(cwd, {
+      reuseExistingBroker: true,
+      workspaceBoundBroker: durable,
+      requireExistingBroker: durable
+    });
     if (durable && client.transport !== "broker") {
       throw new Error("The exact active Codex broker stream is unavailable.");
     }
@@ -1143,7 +1159,11 @@ export async function steerAppServerTurn(cwd, { threadId, turnId, prompt, expect
     throw new Error("The requested Codex workspace does not match the active workspace.");
   }
 
-  const client = await CodexAppServerClient.connect(cwd, { reuseExistingBroker: true });
+  const client = await CodexAppServerClient.connect(cwd, {
+    reuseExistingBroker: true,
+    workspaceBoundBroker: true,
+    requireExistingBroker: true
+  });
   try {
     if (client.transport !== "broker") {
       throw new Error("The exact active Codex broker stream is unavailable.");
@@ -1170,6 +1190,7 @@ export async function runAppServerReview(cwd, options = {}) {
     throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
   }
 
+  const durable = options.durable !== false;
   return withAppServer(cwd, async (client) => {
     emitProgress(options.onProgress, "Starting Codex review thread.", "starting");
     const thread = await startThread(client, cwd, {
@@ -1195,6 +1216,8 @@ export async function runAppServerReview(cwd, options = {}) {
         }),
       {
         onProgress: options.onProgress,
+        durable,
+        allowDirectRetry: !options.requireBroker,
         onResponse(response, state) {
           if (response.reviewThreadId) {
             state.threadIds.add(response.reviewThreadId);
@@ -1218,7 +1241,82 @@ export async function runAppServerReview(cwd, options = {}) {
       error: turnState.error,
       stderr: cleanCodexStderr(client.stderr)
     };
-  }, { requireBroker: options.requireBroker === true });
+  }, { durable, requireBroker: options.requireBroker === true });
+}
+
+/**
+ * Read persisted native history to prove one exact terminal turn after its worker is gone.
+ * The caller owns dead-worker and unknown-job fencing; this function never starts or resumes work.
+ */
+/** @param {string} cwd @param {{threadId?: string, turnId?: string, env?: NodeJS.ProcessEnv}} options */
+export async function readNativeTerminalTurn(cwd, { threadId, turnId, env = process.env } = {}) {
+  if (typeof threadId !== "string" || !threadId || typeof turnId !== "string" || !turnId) {
+    return null;
+  }
+
+  let expectedWorkspace;
+  try {
+    expectedWorkspace = fs.realpathSync(cwd);
+  } catch {
+    return null;
+  }
+
+  try {
+    return await withDirectAppServer(cwd, async (client) => {
+      const response = await requestWithTimeout(
+        client,
+        "thread/read",
+        { threadId, includeTurns: true },
+        NATIVE_TERMINAL_READ_TIMEOUT_MS
+      );
+      const thread = response?.thread;
+      if (thread?.id !== threadId || typeof thread.cwd !== "string") return null;
+
+      let actualWorkspace;
+      try {
+        actualWorkspace = fs.realpathSync(thread.cwd);
+      } catch {
+        return null;
+      }
+      if (actualWorkspace !== expectedWorkspace || !Array.isArray(thread.turns)) return null;
+
+      const matches = thread.turns.filter((turn) => turn?.id === turnId);
+      if (matches.length !== 1) return null;
+      const turn = matches[0];
+      if (!["completed", "failed", "interrupted"].includes(turn.status)) return null;
+
+      const rawOutput = [...(turn.items ?? [])]
+        .reverse()
+        .find((item) => item?.type === "agentMessage" && item.phase === "final_answer")?.text ?? "";
+      const outputBytes = Buffer.from(rawOutput, "utf8");
+      const outputTruncated = outputBytes.byteLength > NATIVE_TERMINAL_RESULT_MAX_BYTES;
+      const boundedOutput = outputTruncated
+        ? outputBytes.subarray(0, NATIVE_TERMINAL_RESULT_MAX_BYTES).toString("utf8")
+        : rawOutput;
+      return {
+        threadId,
+        turnId,
+        terminalStatus: turn.status,
+        result: {
+          threadId,
+          turnId,
+          terminalStatus: turn.status,
+          rawOutput: boundedOutput,
+          resultTruncated: outputTruncated
+        },
+        evidence: {
+          method: "thread/read",
+          threadId,
+          turnId,
+          workspace: actualWorkspace,
+          terminalStatus: turn.status,
+          observedAt: new Date().toISOString()
+        }
+      };
+    }, { env, initializeTimeoutMs: NATIVE_TERMINAL_READ_TIMEOUT_MS });
+  } catch {
+    return null;
+  }
 }
 
 export async function importExternalAgentSession(cwd, options = {}) {

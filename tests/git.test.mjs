@@ -148,6 +148,80 @@ test("collectReviewContext skips broken untracked symlinks instead of crashing",
   assert.match(context.content, /skipped: broken symlink or unreadable file/i);
 });
 
+test("collectReviewContext never follows outside untracked symlinks in inline or reduced context", (t) => {
+  for (const includeDiff of [true, false]) {
+    const cwd = makeTempDir();
+    const outsideDir = makeTempDir();
+    t.after(() => {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    });
+    const outsidePath = path.join(outsideDir, "outside.txt");
+    initGitRepo(cwd);
+    fs.writeFileSync(path.join(cwd, "app.js"), "export const value = 'base';\n");
+    run("git", ["add", "app.js"], { cwd });
+    run("git", ["commit", "-m", "init"], { cwd });
+    fs.writeFileSync(outsidePath, "OUTSIDE_SYMLINK_SECRET_MARKER");
+    fs.symlinkSync(outsidePath, path.join(cwd, "outside-link.txt"));
+
+    const target = resolveReviewTarget(cwd, { scope: "working-tree" });
+    const context = collectReviewContext(cwd, target, { includeDiff });
+
+    assert.equal(context.inputMode, includeDiff ? "inline-diff" : "self-collect");
+    assert.match(context.content, /### outside-link\.txt\n\(skipped: path escapes repository\)/);
+    assert.doesNotMatch(context.content, /OUTSIDE_SYMLINK_SECRET_MARKER/);
+  }
+});
+
+test("collectReviewContext does not follow untracked symlinks to FIFOs", { skip: process.platform === "win32" }, (t) => {
+  const cwd = makeTempDir();
+  const outsideDir = makeTempDir();
+  t.after(() => {
+    fs.rmSync(cwd, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  });
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "export const value = 'base';\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  const fifoPath = path.join(outsideDir, "events.fifo");
+  const fifo = run("mkfifo", [fifoPath], { cwd: outsideDir });
+  assert.equal(fifo.status, 0, fifo.stderr);
+  assert.equal(fs.lstatSync(fifoPath).isFIFO(), true);
+  fs.symlinkSync(fifoPath, path.join(cwd, "events-link"));
+
+  const target = resolveReviewTarget(cwd, { scope: "working-tree" });
+  const context = collectReviewContext(cwd, target, { includeDiff: false });
+
+  assert.match(context.content, /### events-link\n\(skipped: path escapes repository\)/);
+});
+
+test("collectReviewContext skips untracked hard links to outside file inodes", (t) => {
+  const cwd = makeTempDir();
+  const outsideDir = makeTempDir();
+  t.after(() => {
+    fs.rmSync(cwd, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  });
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "export const value = 'base';\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  const outsidePath = path.join(outsideDir, "outside.txt");
+  fs.writeFileSync(outsidePath, "OUTSIDE_HARDLINK_SECRET_MARKER");
+  try {
+    fs.linkSync(outsidePath, path.join(cwd, "outside-hard-link.txt"));
+  } catch (error) {
+    t.skip(`hard links are unavailable for this test: ${error.message}`);
+  }
+
+  const target = resolveReviewTarget(cwd, { scope: "working-tree" });
+  const context = collectReviewContext(cwd, target, { includeDiff: false });
+
+  assert.match(context.content, /### outside-hard-link\.txt\n\(skipped: file has multiple links\)/);
+  assert.doesNotMatch(context.content, /OUTSIDE_HARDLINK_SECRET_MARKER/);
+});
+
 test("collectReviewContext falls back to lightweight context for larger adversarial reviews", () => {
   const cwd = makeTempDir();
   initGitRepo(cwd);

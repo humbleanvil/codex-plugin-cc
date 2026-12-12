@@ -9,10 +9,10 @@ import {
   heartbeatJob,
   markOwnerDetached,
   resolveJobLogFile,
+  resolveJobsDir,
   updateJob,
   upsertJob
 } from "./state.mjs";
-import { resolveStateDir } from "./state.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
 
@@ -25,7 +25,7 @@ const LOG_TRUNCATION_MARKER = "\n[log truncated at 524288 bytes]\n";
 const ownershipByJob = new Map();
 
 function ownershipKey(workspaceRoot, jobId) {
-  return `${resolveStateDir(workspaceRoot)}:${jobId}`;
+  return `${resolveJobsDir(workspaceRoot)}:${jobId}`;
 }
 
 export function nowIso() {
@@ -74,13 +74,17 @@ export function appendLogBlock(logFile, title, body) {
 function safeLogPath(logFile) {
   const resolved = path.resolve(logFile);
   const jobsDir = path.dirname(resolved);
-  const stateDir = path.dirname(jobsDir);
-  if (path.basename(jobsDir) !== "jobs" || path.basename(resolved) !== path.basename(logFile)) {
+  const jobsRoot = path.dirname(jobsDir);
+  const stateDir = path.dirname(jobsRoot);
+  if (!/^[a-f0-9]{64}$/.test(path.basename(jobsDir)) || path.basename(jobsRoot) !== "jobs" || path.basename(resolved) !== path.basename(logFile)) {
     throw new Error("Job log path is outside the private jobs directory.");
   }
   const stateStat = fs.lstatSync(stateDir);
+  const jobsRootStat = fs.lstatSync(jobsRoot);
   const jobsStat = fs.lstatSync(jobsDir);
-  if (!stateStat.isDirectory() || stateStat.isSymbolicLink() || (stateStat.mode & 0o077) !== 0 || !jobsStat.isDirectory() || jobsStat.isSymbolicLink() || (jobsStat.mode & 0o077) !== 0) {
+  if (!stateStat.isDirectory() || stateStat.isSymbolicLink() || (stateStat.mode & 0o077) !== 0 ||
+      !jobsRootStat.isDirectory() || jobsRootStat.isSymbolicLink() || (jobsRootStat.mode & 0o077) !== 0 ||
+      !jobsStat.isDirectory() || jobsStat.isSymbolicLink() || (jobsStat.mode & 0o077) !== 0) {
     throw new Error("Job log directories must be regular directories.");
   }
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.log$/.test(path.basename(resolved))) {
