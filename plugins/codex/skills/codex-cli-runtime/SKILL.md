@@ -21,7 +21,7 @@ Execution rules:
 - Leave `--effort` unset unless the user explicitly requests a specific effort.
 - Leave model unset by default. Add `--model` only when the user explicitly asks for one.
 - Map `spark` to `--model gpt-5.3-codex-spark`.
-- Default to a write-capable Codex run by adding `--write` unless the user explicitly asks for read-only behavior or only wants review, diagnosis, or research without edits.
+- Add `--write` only when the user explicitly requests implementation or file changes. Omit it for ambiguous requests, review, diagnosis, and research.
 
 Command selection:
 - Use exactly one `task` invocation per rescue handoff.
@@ -30,13 +30,14 @@ Command selection:
 - If the forwarded request includes `--effort`, pass it through to `task`.
 - If the forwarded request includes `--resume`, strip that token from the task text and add `--resume-last`.
 - If the forwarded request includes `--fresh`, strip that token from the task text and do not add `--resume-last`.
-- `--resume`: always use `task --resume-last`, even if the request text is ambiguous.
+- `--resume`: use `task --resume-last` only when the user explicitly supplies this routing flag.
 - `--fresh`: always use a fresh `task` run, even if the request sounds like a follow-up.
+- Never infer continuation from the task wording or repository history. Without explicit `--resume`, use a fresh `task` run.
 - `--effort`: accepted values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`.
-- `task --resume-last`: internal helper for "keep going", "resume", "apply the top fix", or "dig deeper" after a previous rescue run.
+- `task --resume-last`: internal helper used only for the explicit `--resume` choice in `/codex:rescue`.
 
 Safety rules:
-- Default to write-capable Codex work in `codex:codex-rescue` unless the user explicitly asks for read-only behavior.
+- Use write-capable Codex work only for an explicit implementation request. Ambiguous requests remain read-only.
 - Preserve the user's task text as-is apart from stripping routing flags.
 - Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own.
 - Return the stdout of the `task` command exactly as-is.

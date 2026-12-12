@@ -9,6 +9,7 @@ they already have.
 
 ## What You Get
 
+- The `bridge` MCP server for normal direct structured delegation and independent reviews
 - `/codex:review` for a normal read-only Codex review
 - `/codex:adversarial-review` for a steerable challenge review
 - `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, and `/codex:cancel` to delegate work, hand off sessions, and manage background jobs
@@ -22,29 +23,69 @@ they already have.
 
 ## Install
 
-To try this fork from a local checkout, start Claude Code in the intended Git worktree with
-`claude --plugin-dir /absolute/path/to/codex-plugin-cc/plugins/codex`. Start a new Claude
-session after updating the plugin. Run `/codex:setup` to check CLI availability and sign-in.
+This repository is the Humble Anvil fork. Its bridge release is version 1.2.0.
+The OpenAI marketplace is a separate upstream distribution and does not provide
+this fork's structured model/effort selection.
 
-The upstream distribution is available through the OpenAI marketplace. Add the marketplace in Claude Code:
+### Pinned fork checkout
+
+For a source-pinned run, check out an exact reviewed commit from this fork:
 
 ```bash
-/plugin marketplace add openai/codex-plugin-cc
+git clone https://github.com/humbleanvil/codex-plugin-cc.git
+cd codex-plugin-cc
+git fetch origin <reviewed-fork-commit>
+git checkout --detach <reviewed-fork-commit>
 ```
 
-Install the plugin:
+Replace `<reviewed-fork-commit>` with the full commit SHA for the fork revision
+you want to run. From the project worktree where you want Claude Code to run,
+start a new session and load the checkout with its absolute path:
 
 ```bash
+claude --plugin-dir /absolute/path/to/codex-plugin-cc/plugins/codex
+```
+
+### Packaged fork install and update
+
+The fork retains the marketplace key `openai-codex` and plugin name `codex`,
+which are also used by upstream. Before installing or updating, open `/plugin`
+and verify that `openai-codex` points to `humbleanvil/codex-plugin-cc`. Do not
+add a second marketplace or install a parallel `codex` plugin under the same
+identity. If the registered source is upstream, use the pinned fork checkout
+above or deliberately switch the registered source before updating.
+If the fork source is pinned to a fixed older tag such as v1.1.0, refreshing
+that tag cannot deliver v1.2.0; use the pinned checkout above until you
+deliberately select an updateable fork ref.
+
+For a first-time packaged install, use a published fork ref containing
+version 1.2.0. Pin the marketplace checkout to that branch or tag when one is
+available:
+
+```bash
+/plugin marketplace add humbleanvil/codex-plugin-cc#<published-fork-ref>
 /plugin install codex@openai-codex
 ```
 
-Reload plugins:
+For an existing installation whose verified source is the fork, update the
+marketplace and plugin after version 1.2.0 is available from that source:
 
 ```bash
-/reload-plugins
+# In a Claude Code session:
+/plugin marketplace update openai-codex
+
+# In a shell:
+claude plugin update codex@openai-codex
 ```
 
-Then run:
+Start a new Claude Code session after the update to load the new package.
+
+Claude Code gives cached marketplace installs a new copy when the computed
+plugin version changes. Version 1.2.0 identifies this bridge update; confirm
+the fork has it before running the update. See [Anthropic's version and update
+guidance](https://code.claude.com/docs/en/plugins/host-marketplace#release-a-new-version).
+
+After installing, run:
 
 ```bash
 /codex:setup
@@ -69,7 +110,19 @@ After install, you should see:
 - the slash commands listed below
 - the `codex:codex-rescue` subagent in `/agents`
 
-One simple first run is:
+## Normal structured workflow
+
+Use the `bridge` MCP tools for an authorized implementation task or independent
+review. After granting the exact worktree from a trusted terminal, call
+`start` with the request ID, task key, role, permission profile, focused prompt,
+and optional model/effort selection. Use the same job ID with `wait`, `result`,
+and `ack`. The [structured delegation guide](#structured-delegation) documents
+grants, recovery, permission profiles, and exact resume behavior.
+
+## Manual slash-command quickstart
+
+The slash commands and standalone CLI remain an explicit manual route. One
+manual first run is:
 
 ```bash
 /codex:review --background
@@ -130,7 +183,9 @@ This command is read-only. It does not fix code.
 
 ### `/codex:rescue`
 
-Hands a task to Codex through the `codex:codex-rescue` subagent.
+Manual compatibility route that hands an explicitly requested task to Codex
+through the `codex:codex-rescue` subagent. For authorized durable work and
+independent reviews, use the direct structured `bridge` tools below.
 
 Use it when you want Codex to:
 
@@ -277,7 +332,12 @@ permissions and Codex's native sandbox govern access outside the bridge.
 
 - Use `worktrees` to discover granted worktrees. Use `start` with the exact
   root, a stable request ID, a task key, a role, the permission profile and
-  a focused prompt. Retry a lost reply using identical arguments and request ID.
+  a focused prompt. Optional `model` and `effort` selections accept the same
+  native values as the companion CLI; `spark` normalizes to
+  `gpt-5.3-codex-spark`, and effort is case-normalized from `none`, `minimal`,
+  `low`, `medium`, `high`, or `xhigh`. Retry a lost reply using identical
+  arguments and request ID. Omitted selections keep the native defaults and
+  the v1.1 request identity.
 - The bridge admits one unresolved writer per repository task and one per
   worktree. Independent worktrees can run concurrently. Manual writable jobs
   can provide `--task-key` to share that key. Writable manual jobs without a
@@ -295,7 +355,13 @@ permissions and Codex's native sandbox govern access outside the bridge.
   interrupt remains pending until Codex reports a terminal outcome. If an
   interrupt was `not-attempted`, wait for exact IDs before requesting it with
   a new operation ID. Use `resume` with a new request ID on a known terminal
-  native thread and within the current worktree grant.
+  native thread and within the current worktree grant. Resume targets the
+  exact terminal thread and carries forward its original role, permission
+  profile, model, and effort selection. It is admitted only while the current
+  Git HEAD matches the predecessor's admitted source revision. Start a new job
+  for changed source. Result selection evidence distinguishes caller requests,
+  native thread configuration, and turn-effective selection; unknown
+  turn-effective values remain unknown.
 - Closing Claude detaches jobs. `claude --resume <session-id>` recovers the
   same coordinator grants. Startup and compaction hooks surface a compact job
   summary, and paginated discovery can recover older work. An unknown job

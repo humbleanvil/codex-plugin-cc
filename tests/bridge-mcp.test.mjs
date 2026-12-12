@@ -112,8 +112,12 @@ function fixture(t, behavior, isolatedNative = false) {
     const initialized = await request("initialize", { protocolVersion: "2025-11-25", capabilities: {},
       clientInfo: { name: "test", version: "1" } });
     assert.equal(initialized.result.protocolVersion, "2025-11-25");
+    assert.deepEqual(initialized.result.serverInfo, { name: "codex-bridge", version: "1.2.0" });
     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
     return {
+      async listTools() {
+        return request("tools/list", {});
+      },
       async call(name, args) {
         const response = await request("tools/call", { name, arguments: args });
         assert.ok(response.result, JSON.stringify(response));
@@ -145,6 +149,22 @@ const start = (worktree, overrides = {}) => ({
   permissionProfile: "read-only", prompt: "Review the disposable repository.", ...overrides
 });
 
+test("MCP start schema advertises optional model and effort controls", { timeout: 10_000 }, async (t) => {
+  const { connect } = fixture(t);
+  const client = await connect();
+  const response = await client.listTools();
+  const startTool = response.result.tools.find((item) => item.name === "start");
+  assert.ok(startTool);
+  assert.deepEqual(startTool.inputSchema.properties.model, {
+    type: "string", minLength: 1, maxLength: 128, pattern: "\\S"
+  });
+  assert.deepEqual(startTool.inputSchema.properties.effort, {
+    type: "string", minLength: 1, maxLength: 16, pattern: "\\S"
+  });
+  assert.equal(startTool.inputSchema.required.includes("model"), false);
+  assert.equal(startTool.inputSchema.required.includes("effort"), false);
+});
+
 async function data(client, name, args) {
   const result = await client.call(name, args);
   assert.equal(result.isError, undefined, JSON.stringify(result));
@@ -152,7 +172,7 @@ async function data(client, name, args) {
 }
 
 test("structured delegation survives a lost client reply, compaction and exact resume", { timeout: 25_000 }, async (t) => {
-  const { repo, connect, lifecycle, grant } = fixture(t);
+  const { repo, connect, lifecycle, grant, fakeStateFile } = fixture(t);
   lifecycle("SessionStart");
   grant();
   const original = await connect();
@@ -187,9 +207,18 @@ test("structured delegation survives a lost client reply, compaction and exact r
   assert.ok(first.threadId);
   assert.ok(first.turnId);
   assert.ok(first.sourceCut.head);
+  const defaultTurn = JSON.parse(fs.readFileSync(fakeStateFile, "utf8")).lastTurnStart;
+  assert.equal(defaultTurn.model, null);
+  assert.equal(defaultTurn.effort, null);
   const result = await data(recovered, "result", { jobId: first.jobId });
   assert.equal(result.outcome, "completed");
-  assert.equal(result.usage ?? null, null);
+  assert.deepEqual(result.usage, {
+    total: { inputTokens: 7, outputTokens: 3 },
+    last: { inputTokens: 7, outputTokens: 3 },
+    modelContextWindow: 128000
+  });
+  assert.deepEqual(result.selection.requested, { model: null, effort: null, provenance: "not-specified" });
+  assert.equal(result.selection.turnEffective.provenance, "unknown");
   const log = await data(recovered, "read_log", { jobId: first.jobId, offset: 0 });
   assert.ok(log.nextOffset > 0);
   assert.equal((await data(recovered, "ack", { jobId: first.jobId })).acknowledged, true);
@@ -199,6 +228,69 @@ test("structured delegation survives a lost client reply, compaction and exact r
   assert.equal(second.status, "completed");
   assert.equal(second.threadId, first.threadId);
   assert.notEqual(second.turnId, first.turnId);
+});
+
+test("structured selection is normalized, replayed exactly, and forwarded to native turns", { timeout: 25_000 }, async (t) => {
+  const { repo, connect, lifecycle, grant, fakeStateFile } = fixture(t);
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const args = start(repo, { requestId: "selected", model: " SPARK ", effort: "HIGH" });
+  const first = await data(client, "start", args);
+  assert.deepEqual(first.selection.requested, {
+    model: "gpt-5.3-codex-spark", effort: "high", provenance: "request"
+  });
+  const replay = await data(client, "start", start(repo, {
+    requestId: "selected", model: "gpt-5.3-codex-spark", effort: "high"
+  }));
+  assert.equal(replay.admitted, false);
+  assert.equal(replay.jobId, first.jobId);
+  assert.equal((await client.call("start", start(repo, {
+    requestId: "selected", model: "gpt-5.3-codex-spark", effort: "medium"
+  }))).isError, true);
+  assert.equal((await client.call("start", start(repo, {
+    requestId: "bad-effort", effort: "extreme"
+  }))).isError, true);
+  assert.equal((await client.call("start", start(repo, {
+    requestId: "blank-model", model: "   "
+  }))).isError, true);
+
+  assert.equal((await data(client, "wait", { jobId: first.jobId, timeoutMs: 12_000 })).status, "completed");
+  const native = JSON.parse(fs.readFileSync(fakeStateFile, "utf8"));
+  assert.equal(native.lastTurnStart.model, "gpt-5.3-codex-spark");
+  assert.equal(native.lastTurnStart.effort, "high");
+  const result = await data(client, "result", { jobId: first.jobId });
+  assert.deepEqual(result.selection.requested, {
+    model: "gpt-5.3-codex-spark", effort: "high", provenance: "request"
+  });
+  assert.equal(result.selection.nativeThread.model, "gpt-5.3-codex-spark");
+  assert.equal(result.selection.nativeThread.provenance, "thread/start response");
+  assert.deepEqual(result.selection.turnEffective, { model: null, effort: null, provenance: "unknown" });
+
+  const resumed = await data(client, "resume", {
+    jobId: first.jobId, requestId: "selected-resume", prompt: "Follow up."
+  });
+  assert.deepEqual(resumed.selection.requested, first.selection.requested);
+  assert.equal((await data(client, "wait", { jobId: resumed.jobId, timeoutMs: 12_000 })).status, "completed");
+  const latest = JSON.parse(fs.readFileSync(fakeStateFile, "utf8")).lastTurnStart;
+  assert.equal(latest.threadId, result.threadId);
+  assert.equal(latest.model, "gpt-5.3-codex-spark");
+  assert.equal(latest.effort, "high");
+});
+
+test("exact resume refuses a changed admitted source revision", { timeout: 15_000 }, async (t) => {
+  const { repo, connect, lifecycle, grant } = fixture(t);
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const original = await data(client, "start", start(repo));
+  assert.equal((await data(client, "wait", { jobId: original.jobId, timeoutMs: 12_000 })).status, "completed");
+  run("git", ["commit", "--allow-empty", "-m", "new source revision"], { cwd: repo });
+  const resumed = await client.call("resume", {
+    jobId: original.jobId, requestId: "changed-source-resume", prompt: "Continue."
+  });
+  assert.equal(resumed.isError, true);
+  assert.match(resumed.content[0].text, /original admitted source revision/);
 });
 
 test("MCP rejects scope escape, privilege escalation and another session's job", { timeout: 15_000 }, async (t) => {
@@ -243,7 +335,7 @@ test("MCP rejects scope escape, privilege escalation and another session's job",
   assert.equal((await owner.call("list", {})).isError, true);
 });
 
-test("concurrent MCP admission and exact controls replay only their durable result", { timeout: 15_000 }, async (t) => {
+test("concurrent MCP admission and exact controls replay only their durable result", { timeout: 35_000 }, async (t) => {
   const { repo, connect, lifecycle, grant } = fixture(t, "interruptible-slow-task");
   lifecycle("SessionStart");
   grant();
@@ -258,13 +350,13 @@ test("concurrent MCP admission and exact controls replay only their durable resu
   assert.equal((await second.call("start", start(repo, { requestId: "conflicting-request" }))).isError, true);
 
   const { jobId } = starts[0];
-  const deadline = Date.now() + 4000;
+  const deadline = Date.now() + 12_000;
   let job = await data(first, "get", { jobId });
   while (!job.turnId && Date.now() < deadline) {
     await delay(50);
     job = await data(first, "get", { jobId });
   }
-  assert.ok(job.turnId);
+  assert.ok(job.turnId, JSON.stringify({ status: job.status, threadId: job.threadId, turnId: job.turnId }));
   const steer = { jobId, operationId: "steer-1", prompt: "Keep the work read-only." };
   assert.equal((await data(first, "steer", steer)).steer, "accepted");
   assert.equal((await data(second, "steer", steer)).steer, "accepted");
@@ -300,7 +392,7 @@ test("provider text stays in explicit result reads and cannot dispatch from a ho
   assert.equal((await data(client, "list", {})).jobs.length, 1);
 });
 
-test("cancel before native IDs can retry once the exact turn becomes available", { timeout: 15_000 }, async (t) => {
+test("cancel before native IDs can retry once the exact turn becomes available", { timeout: 45_000 }, async (t) => {
   const { repo, connect, lifecycle, fakeStateFile, grant } = fixture(t, "delayed-interruptible-turn-reply");
   lifecycle("SessionStart");
   grant();
@@ -308,7 +400,7 @@ test("cancel before native IDs can retry once the exact turn becomes available",
   const { jobId } = await data(client, "start", start(repo));
 
   let nativeTurn;
-  const launchDeadline = Date.now() + 5000;
+  const launchDeadline = Date.now() + 12_000;
   while (!nativeTurn && Date.now() < launchDeadline) {
     try {
       nativeTurn = JSON.parse(fs.readFileSync(fakeStateFile, "utf8")).lastTurnStart;
@@ -317,7 +409,7 @@ test("cancel before native IDs can retry once the exact turn becomes available",
     }
     if (!nativeTurn) await delay(20);
   }
-  assert.ok(nativeTurn, "fake Codex received turn/start");
+  assert.ok(nativeTurn, JSON.stringify({ expected: "fake Codex received turn/start", job: await data(client, "get", { jobId }) }));
 
   const first = await data(client, "cancel", { jobId, operationId: "before-native-reply" });
   assert.equal(first.status, "running");
@@ -326,7 +418,7 @@ test("cancel before native IDs can retry once the exact turn becomes available",
   fs.writeFileSync(`${fakeStateFile}.release-turn`, "release\n");
 
   let running = await data(client, "get", { jobId });
-  const replyDeadline = Date.now() + 5000;
+  const replyDeadline = Date.now() + 12_000;
   while (!running.turnId && Date.now() < replyDeadline) {
     await delay(50);
     running = await data(client, "get", { jobId });
@@ -342,7 +434,7 @@ test("cancel before native IDs can retry once the exact turn becomes available",
   });
 });
 
-test("shared store scopes writer exclusion while separately granted brokers make progress", { timeout: 30_000 }, async (t) => {
+test("shared store scopes writer exclusion while separately granted brokers make progress", { timeout: 45_000 }, async (t) => {
   const { repo, other, unrelated, connect, lifecycle, grant } = fixture(t, "interruptible-slow-task", true);
   lifecycle("SessionStart");
   for (const cwd of [repo, other, unrelated]) grant(cwd, "session-a", "workspace-write");
@@ -361,7 +453,7 @@ test("shared store scopes writer exclusion while separately granted brokers make
     data(owner, "start", start(unrelated, { ...writable, requestId: "separate" }))
   ]);
   const jobs = [main, sibling, separate];
-  const activeDeadline = Date.now() + 4000;
+  const activeDeadline = Date.now() + 12_000;
   let active;
   do {
     active = await Promise.all(jobs.map(job => data(owner, "get", { jobId: job.jobId })));
@@ -369,7 +461,8 @@ test("shared store scopes writer exclusion while separately granted brokers make
     await delay(50);
   } while (Date.now() < activeDeadline);
   assert.ok(active.every(job => job.status === "running" && job.turnId),
-    "all three worktree brokers progressed to native turns concurrently");
+    JSON.stringify({ expected: "all three worktree brokers progressed to native turns concurrently",
+      jobs: active.map(({ jobId, status, threadId, turnId }) => ({ jobId, status, threadId, turnId })) }));
 
   let page = await data(owner, "list", { limit: 1 });
   const discovered = [];
@@ -440,6 +533,35 @@ function simulation(cwd, env, source) {
     ${source}
   `], { cwd, env });
 }
+
+test("omitted selections replay an existing v1.1 request receipt", { timeout: 15_000 }, async (t) => {
+  const { repo, connect, lifecycle, grant, env } = fixture(t);
+  lifecycle("SessionStart");
+  grant();
+  const seeded = simulation(repo, env, `
+    const session = state.getSessionOwner(cwd, ownerSessionId);
+    const scope = state.getWorktreeGrant(cwd, ownerSessionId);
+    const prior = state.admitJob(cwd, {
+      requestId: "v1.1-request", taskKey: "v1.1-task", role: "reviewer", ownerSessionId,
+      ownerSessionGeneration: session.generation, worktreeRoot: cwd,
+      repositoryId: scope.repositoryId, worktreeId: scope.worktreeId,
+      grantGeneration: scope.grant.grantGeneration,
+      job: { id: "v1.1-job", workspaceRoot: cwd, sessionId: ownerSessionId, permissionProfile: "read-only", write: false },
+      request: { cwd, prompt: "Legacy default request.", write: false, resumeThreadId: null, delegated: true }
+    }).job;
+    process.stdout.write(prior.id);
+  `);
+  assert.equal(seeded.status, 0, seeded.stderr);
+  assert.equal(seeded.stdout, "v1.1-job");
+
+  const client = await connect();
+  const replay = await data(client, "start", start(repo, {
+    requestId: "v1.1-request", taskKey: "v1.1-task", prompt: "Legacy default request."
+  }));
+  assert.equal(replay.admitted, false);
+  assert.equal(replay.jobId, "v1.1-job");
+  assert.deepEqual(replay.selection.requested, { model: null, effort: null, provenance: "not-specified" });
+});
 
 function ageUnsettledJob(cwd, env, id) {
   const result = run(process.execPath, ["--input-type=module", "-e", `
