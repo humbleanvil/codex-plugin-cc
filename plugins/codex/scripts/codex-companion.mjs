@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -17,6 +18,7 @@ import {
     importExternalAgentSession,
     interruptAppServerTurn,
     parseStructuredOutput,
+    readNativeTerminalTurn,
     readOutputSchema,
     runAppServerReview,
     runAppServerTurn
@@ -24,15 +26,21 @@ import {
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
-import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
+import { binaryAvailable, runCommandChecked } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
+  admitJob,
+  authorizeJobDispatch,
   generateJobId,
+  getJob,
+  grantWorktree,
+  settleUnknownJob,
+  requestJobCancel,
+  completeJobOperation,
   getConfig,
   listJobs,
   setConfig,
-  upsertJob,
-  writeJobFile
+  upsertJob
 } from "./lib/state.mjs";
 import {
   buildSingleJobSnapshot,
@@ -79,11 +87,14 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--task-key <id>] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
-      "  node scripts/codex-companion.mjs cancel [job-id] [--json]"
+      "  node scripts/codex-companion.mjs cancel [job-id] [--json]",
+      "  node scripts/codex-companion.mjs grant-worktree --cwd <path> --session <id> --profile <read-only|workspace-write> --json",
+      "  node scripts/codex-companion.mjs reconcile-job --cwd <path> --job-id <id> --json",
+      "  node scripts/codex-companion.mjs abandon-unknown --job-id <id> --evidence <description> --confirm-abandon --json"
     ].join("\n")
   );
 }
@@ -292,7 +303,7 @@ function isActiveJobStatus(status) {
 }
 
 function getCurrentClaudeSessionId() {
-  return process.env[SESSION_ID_ENV] ?? null;
+  return process.env.CLAUDE_CODE_SESSION_ID ?? process.env[SESSION_ID_ENV] ?? null;
 }
 
 function filterJobsForCurrentClaudeSession(jobs) {
@@ -309,8 +320,8 @@ function findLatestResumableTaskJob(jobs) {
       (job) =>
         job.jobClass === "task" &&
         job.threadId &&
-        job.status !== "queued" &&
-        job.status !== "running"
+        !job.requestId &&
+        ["completed", "failed", "cancelled", "interrupted"].includes(job.status)
     ) ?? null
   );
 }
@@ -355,6 +366,15 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   return findLatestTaskThread(workspaceRoot);
 }
 
+function verifyJobDispatch(workspaceRoot, { jobId, ownerContext }) {
+  const { authorized, reason } = authorizeJobDispatch(workspaceRoot, jobId, ownerContext);
+  if (authorized) return;
+  if (reason === "cancel-requested") {
+    throw Object.assign(new Error("Cancelled before native turn start."), { executionCancelled: true });
+  }
+  throw new Error("The current job owner or worktree grant no longer permits native execution.");
+}
+
 async function executeReviewRun(request) {
   ensureCodexAvailable(request.cwd);
   ensureGitRepository(request.cwd);
@@ -370,6 +390,8 @@ async function executeReviewRun(request) {
     const result = await runAppServerReview(request.cwd, {
       target: reviewTarget,
       model: request.model,
+      durable: true,
+      beforeTurnStart: () => verifyJobDispatch(request.cwd, request),
       onProgress: request.onProgress
     });
     const payload = {
@@ -395,6 +417,7 @@ async function executeReviewRun(request) {
 
     return {
       exitStatus: result.status,
+      terminalStatus: result.terminalStatus ?? result.turn?.status ?? null,
       threadId: result.threadId,
       turnId: result.turnId,
       payload,
@@ -412,7 +435,10 @@ async function executeReviewRun(request) {
     prompt,
     model: request.model,
     sandbox: "read-only",
+    durable: true,
+    expectedWorkspace: context.repoRoot,
     outputSchema: readOutputSchema(REVIEW_SCHEMA),
+    beforeTurnStart: () => verifyJobDispatch(context.repoRoot, request),
     onProgress: request.onProgress
   });
   const parsed = parseStructuredOutput(result.finalMessage, {
@@ -442,6 +468,7 @@ async function executeReviewRun(request) {
 
   return {
     exitStatus: result.status,
+    terminalStatus: result.terminalStatus ?? result.turn?.status ?? null,
     threadId: result.threadId,
     turnId: result.turnId,
     payload,
@@ -467,7 +494,7 @@ async function executeTaskRun(request) {
     resumeLast: request.resumeLast
   });
 
-  let resumeThreadId = null;
+  let resumeThreadId = request.resumeThreadId ?? null;
   if (request.resumeLast) {
     const latestThread = await resolveLatestTrackedTaskThread(workspaceRoot, {
       excludeJobId: request.jobId
@@ -482,6 +509,16 @@ async function executeTaskRun(request) {
     throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
   }
 
+  if (request.delegated) {
+    if (request.cwd !== workspaceRoot) {
+      throw new Error("The admitted worktree has changed.");
+    }
+    const head = runCommandChecked("git", ["rev-parse", "--verify", "HEAD"], { cwd: workspaceRoot, shell: false }).stdout.trim();
+    if (head !== request.sourceCut?.head) {
+      throw new Error("The admitted Git HEAD has changed. Inspect the worktree and submit a new request if needed.");
+    }
+  }
+
   const result = await runAppServerTurn(workspaceRoot, {
     resumeThreadId,
     prompt: request.prompt,
@@ -491,6 +528,10 @@ async function executeTaskRun(request) {
     sandbox: request.write ? "workspace-write" : "read-only",
     onProgress: request.onProgress,
     persistThread: true,
+    durable: true,
+    requireBroker: Boolean(request.delegated),
+    expectedWorkspace: workspaceRoot,
+    beforeTurnStart: () => verifyJobDispatch(workspaceRoot, request),
     threadName: resumeThreadId ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });
 
@@ -511,6 +552,9 @@ async function executeTaskRun(request) {
   const payload = {
     status: result.status,
     threadId: result.threadId,
+    turnId: result.turnId,
+    terminalStatus: result.turn?.status ?? null,
+    usage: result.usage ?? null,
     rawOutput,
     touchedFiles: result.touchedFiles,
     reasoningSummary: result.reasoningSummary
@@ -518,11 +562,12 @@ async function executeTaskRun(request) {
 
   return {
     exitStatus: result.status,
+    terminalStatus: result.turn?.status ?? null,
     threadId: result.threadId,
     turnId: result.turnId,
     payload,
     rendered,
-    summary: firstMeaningfulLine(rawOutput, firstMeaningfulLine(failureMessage, `${taskMetadata.title} finished.`)),
+    summary: request.delegated ? taskMetadata.title : firstMeaningfulLine(rawOutput, firstMeaningfulLine(failureMessage, `${taskMetadata.title} finished.`)),
     jobTitle: taskMetadata.title,
     jobClass: "task",
     write: Boolean(request.write)
@@ -577,16 +622,12 @@ function createCompanionJob({ prefix, kind, title, workspaceRoot, jobClass, summ
   });
 }
 
-function createTrackedProgress(job, options = {}) {
-  const logFile = options.logFile ?? createJobLogFile(job.workspaceRoot, job.id, job.title);
-  return {
+function createTrackedProgress(job, { logFile, stderr, ownerContext }) {
+  return createProgressReporter({
+    stderr,
     logFile,
-    progress: createProgressReporter({
-      stderr: Boolean(options.stderr),
-      logFile,
-      onEvent: createJobProgressUpdater(job.workspaceRoot, job.id)
-    })
-  };
+    onEvent: createJobProgressUpdater(job.workspaceRoot, job.id, { ownerContext })
+  });
 }
 
 function buildTaskJob(workspaceRoot, taskMetadata, write) {
@@ -656,11 +697,12 @@ function requireTaskRequest(prompt, resumeLast) {
 }
 
 async function runForegroundCommand(job, runner, options = {}) {
-  const { logFile, progress } = createTrackedProgress(job, {
-    logFile: options.logFile,
-    stderr: !options.json
-  });
-  const execution = await runTrackedJob(job, () => runner(progress), { logFile });
+  upsertJob(job.workspaceRoot, { ...job, status: "queued", phase: "queued" });
+  const logFile = options.logFile ?? createJobLogFile(job.workspaceRoot, job.id, job.title);
+  const execution = await runTrackedJob(job, (ownerContext) => {
+    const progress = createTrackedProgress(job, { logFile, stderr: !options.json, ownerContext });
+    return runner(progress, ownerContext);
+  }, { logFile });
   outputResult(options.json ? execution.payload : execution.rendered, options.json);
   if (execution.exitStatus !== 0) {
     process.exitCode = execution.exitStatus;
@@ -668,34 +710,29 @@ async function runForegroundCommand(job, runner, options = {}) {
   return execution;
 }
 
-function spawnDetachedTaskWorker(cwd, jobId) {
+function launchAdmittedTask(job) {
+  // Admission is durable before spawning. A lost spawn reply never causes a replay.
+  const cwd = job.workspaceRoot;
   const scriptPath = path.join(ROOT_DIR, "scripts", "codex-companion.mjs");
-  const child = spawn(process.execPath, [scriptPath, "task-worker", "--cwd", cwd, "--job-id", jobId], {
+  const child = spawn(process.execPath, [scriptPath, "task-worker", "--cwd", cwd, "--job-id", job.id], {
     cwd,
     env: process.env,
     detached: true,
     stdio: "ignore",
     windowsHide: true
   });
+  child.on("error", () => {
+    process.stderr.write("The Codex job worker could not be launched. Inspect the existing job ID.\n");
+  });
   child.unref();
-  return child;
 }
 
-function enqueueBackgroundTask(cwd, job, request) {
-  const { logFile } = createTrackedProgress(job);
-  appendLogLine(logFile, "Queued for background execution.");
-
-  const child = spawnDetachedTaskWorker(cwd, job.id);
-  const queuedRecord = {
-    ...job,
-    status: "queued",
-    phase: "queued",
-    pid: child.pid ?? null,
-    logFile,
-    request
-  };
-  writeJobFile(job.workspaceRoot, job.id, queuedRecord);
+function enqueueBackgroundTask(job, request) {
+  const queuedRecord = { ...job, status: "queued", phase: "queued", request };
   upsertJob(job.workspaceRoot, queuedRecord);
+  const logFile = createJobLogFile(job.workspaceRoot, job.id, job.title);
+  appendLogLine(logFile, "Queued for background execution.");
+  launchAdmittedTask(queuedRecord);
 
   return {
     payload: {
@@ -707,6 +744,42 @@ function enqueueBackgroundTask(cwd, job, request) {
     },
     logFile
   };
+}
+
+export function enqueueDelegatedTask(input) {
+  const write = input.permissionProfile === "workspace-write";
+  const title = input.resumeThreadId ? "Codex Delegated Resume" : "Codex Delegation";
+  const job = {
+    ...buildTaskJob(input.worktreeRoot, { title, summary: title }, write),
+    sessionId: input.ownerSessionId,
+    sourceCut: input.sourceCut,
+    resumeFromJobId: input.resumeFromJobId ?? null,
+    permissionProfile: input.permissionProfile
+  };
+  const request = {
+    cwd: input.worktreeRoot,
+    prompt: input.prompt,
+    write,
+    resumeThreadId: input.resumeThreadId ?? null,
+    delegated: true
+  };
+  const admission = admitJob(input.worktreeRoot, {
+    requestId: input.requestId,
+    repositoryId: input.repositoryId,
+    worktreeId: input.worktreeId,
+    grantGeneration: input.grantGeneration,
+    worktreeRoot: input.worktreeRoot,
+    taskKey: input.taskKey,
+    role: input.role,
+    ownerSessionId: input.ownerSessionId,
+    ownerSessionGeneration: input.ownerSessionGeneration,
+    job,
+    request
+  });
+  if (admission.created) {
+    launchAdmittedTask(admission.job);
+  }
+  return admission;
 }
 
 async function handleReviewCommand(argv, config) {
@@ -738,9 +811,11 @@ async function handleReviewCommand(argv, config) {
   });
   await runForegroundCommand(
     job,
-    (progress) =>
+    (progress, ownerContext) =>
       executeReviewRun({
         cwd,
+        jobId: job.id,
+        ownerContext,
         base: options.base,
         scope: options.scope,
         model: options.model,
@@ -761,7 +836,7 @@ async function handleReview(argv) {
 
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "cwd", "prompt-file"],
+    valueOptions: ["model", "effort", "cwd", "prompt-file", "task-key"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"],
     aliasMap: {
       m: "model"
@@ -780,6 +855,10 @@ async function handleTask(argv) {
     throw new Error("Choose either --resume/--resume-last or --fresh.");
   }
   const write = Boolean(options.write);
+  const taskKey = options["task-key"] ?? null;
+  if (taskKey !== null && !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(taskKey)) {
+    throw new Error("Provide a valid task key.");
+  }
   const taskMetadata = buildTaskRunMetadata({
     prompt,
     resumeLast
@@ -789,7 +868,7 @@ async function handleTask(argv) {
     ensureCodexAvailable(cwd);
     requireTaskRequest(prompt, resumeLast);
 
-    const job = buildTaskJob(workspaceRoot, taskMetadata, write);
+    const job = { ...buildTaskJob(workspaceRoot, taskMetadata, write), taskKey };
     const request = buildTaskRequest({
       cwd,
       model,
@@ -799,15 +878,15 @@ async function handleTask(argv) {
       resumeLast,
       jobId: job.id
     });
-    const { payload } = enqueueBackgroundTask(cwd, job, request);
+    const { payload } = enqueueBackgroundTask(job, request);
     outputCommandResult(payload, renderQueuedTaskLaunch(payload), options.json);
     return;
   }
 
-  const job = buildTaskJob(workspaceRoot, taskMetadata, write);
+  const job = { ...buildTaskJob(workspaceRoot, taskMetadata, write), taskKey };
   await runForegroundCommand(
     job,
-    (progress) =>
+    (progress, ownerContext) =>
       executeTaskRun({
         cwd,
         model,
@@ -816,6 +895,7 @@ async function handleTask(argv) {
         write,
         resumeLast,
         jobId: job.id,
+        ownerContext,
         onProgress: progress
       }),
     { json: options.json }
@@ -856,28 +936,15 @@ async function handleTaskWorker(argv) {
     throw new Error(`Stored job ${options["job-id"]} is missing its task request payload.`);
   }
 
-  const { logFile, progress } = createTrackedProgress(
-    {
-      ...storedJob,
-      workspaceRoot
-    },
-    {
-      logFile: storedJob.logFile ?? null
-    }
-  );
-  await runTrackedJob(
-    {
-      ...storedJob,
-      workspaceRoot,
-      logFile
-    },
-    () =>
-      executeTaskRun({
-        ...request,
-        onProgress: progress
-      }),
-    { logFile }
-  );
+  const job = { ...storedJob, workspaceRoot };
+  const logFile = job.logFile ?? createJobLogFile(workspaceRoot, job.id, job.title);
+  await runTrackedJob(job, (ownerContext) => executeTaskRun({
+    ...request,
+    jobId: job.id,
+    ownerContext,
+    sourceCut: job.sourceCut,
+    onProgress: createTrackedProgress(job, { logFile, ownerContext })
+  }), { logFile });
 }
 
 async function handleStatus(argv) {
@@ -960,6 +1027,22 @@ function handleTaskResumeCandidate(argv) {
   outputCommandResult(payload, rendered, options.json);
 }
 
+export async function cancelExactJob(workspaceRoot, jobId, operationId) {
+  const intent = requestJobCancel(workspaceRoot, jobId, operationId);
+  if (!intent.started || intent.queued) {
+    return { job: intent.job, interrupt: null, operationOutcome: intent.operation?.outcome ?? null };
+  }
+
+  const { threadId, turnId } = intent.job;
+  const interrupt = await interruptAppServerTurn(workspaceRoot, {
+    threadId, turnId, durable: intent.job.durable,
+    expectedWorkspace: intent.job.durable ? workspaceRoot : null
+  });
+  const operationOutcome = interrupt.interrupted ? "accepted" : interrupt.attempted ? "unknown" : "not-attempted";
+  completeJobOperation(workspaceRoot, jobId, operationId, operationOutcome);
+  return { job: getJob(workspaceRoot, jobId), interrupt, operationOutcome };
+}
+
 async function handleCancel(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
@@ -969,56 +1052,79 @@ async function handleCancel(argv) {
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
   const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { env: process.env });
-  const existing = readStoredJob(workspaceRoot, job.id) ?? {};
-  const threadId = existing.threadId ?? job.threadId ?? null;
-  const turnId = existing.turnId ?? job.turnId ?? null;
-
-  const interrupt = await interruptAppServerTurn(cwd, { threadId, turnId });
-  if (interrupt.attempted) {
-    appendLogLine(
-      job.logFile,
-      interrupt.interrupted
-        ? `Requested Codex turn interrupt for ${turnId} on ${threadId}.`
-        : `Codex turn interrupt failed${interrupt.detail ? `: ${interrupt.detail}` : "."}`
-    );
-  }
-
-  terminateProcessTree(job.pid ?? Number.NaN);
-  appendLogLine(job.logFile, "Cancelled by user.");
-
-  const completedAt = nowIso();
-  const nextJob = {
-    ...job,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    completedAt,
-    errorMessage: "Cancelled by user."
-  };
-
-  writeJobFile(workspaceRoot, job.id, {
-    ...existing,
-    ...nextJob,
-    cancelledAt: completedAt
-  });
-  upsertJob(workspaceRoot, {
-    id: job.id,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    errorMessage: "Cancelled by user.",
-    completedAt
-  });
-
+  const result = await cancelExactJob(workspaceRoot, job.id, randomUUID());
   const payload = {
     jobId: job.id,
-    status: "cancelled",
+    status: result.job.status,
     title: job.title,
-    turnInterruptAttempted: interrupt.attempted,
-    turnInterrupted: interrupt.interrupted
+    turnInterruptAttempted: result.interrupt?.attempted ?? false,
+    interruptOutcome: result.operationOutcome,
+    turnInterrupted: result.interrupt?.interrupted ?? false
   };
+  const rendered = result.job.status === "cancelled"
+    ? renderCancelReport(result.job)
+    : `Cancel requested for ${job.id}. Check /codex:status ${job.id} for the native outcome.\n`;
+  outputCommandResult(payload, rendered, options.json);
+}
 
-  outputCommandResult(payload, renderCancelReport(nextJob), options.json);
+function handleGrantWorktree(argv) {
+  const { options } = parseCommandInput(argv, {
+    valueOptions: ["cwd", "session", "profile"], booleanOptions: ["json"]
+  });
+  const sessionId = options.session;
+  if (!options.cwd || typeof sessionId !== "string" ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(sessionId) ||
+      !["read-only", "workspace-write"].includes(options.profile)) {
+    throw new Error("Use --cwd, --session and --profile read-only|workspace-write to grant a worktree.");
+  }
+  const cwd = fs.realpathSync(resolveCommandCwd(options));
+  if (fs.realpathSync(ensureGitRepository(cwd)) !== cwd) {
+    throw new Error("Grant the exact Git worktree root.");
+  }
+  const grant = grantWorktree(cwd, sessionId, options.profile);
+  outputResult(options.json ? grant : `Granted ${options.profile} for ${cwd} to session ${sessionId}.\n`, options.json);
+}
+
+export async function reconcileExactJob(workspaceRoot, jobId, checkAuthority) {
+  const job = getJob(workspaceRoot, jobId);
+  if (!job) throw new Error("Job unavailable in this worktree incarnation.");
+  if (job.status !== "unknown") return job;
+
+  let proof;
+  if (job.threadId && job.turnId) {
+    proof = await readNativeTerminalTurn(workspaceRoot, { threadId: job.threadId, turnId: job.turnId });
+  } else if (!job.ownerId && job.ownerGeneration === 0) {
+    proof = { disposition: "not-dispatched" };
+  }
+  if (!proof) return job;
+  checkAuthority?.();
+  const resolution = settleUnknownJob(workspaceRoot, jobId, proof);
+  return resolution.job ?? job;
+}
+
+async function handleReconcileJob(argv) {
+  const { options } = parseCommandInput(argv, {
+    valueOptions: ["cwd", "job-id"], booleanOptions: ["json"]
+  });
+  if (!options["job-id"]) throw new Error("Provide an exact --job-id.");
+  const job = await reconcileExactJob(resolveCommandWorkspace(options), options["job-id"]);
+  const view = { jobId: job.id, status: job.status, threadId: job.threadId ?? null, turnId: job.turnId ?? null };
+  outputResult(options.json ? view : `${job.id}: ${job.status}\n`, options.json);
+}
+
+function handleAbandonUnknown(argv) {
+  const { options } = parseCommandInput(argv, {
+    valueOptions: ["job-id", "evidence"], booleanOptions: ["confirm-abandon", "json"]
+  });
+  if (!options["job-id"] || !options["confirm-abandon"] || !options.evidence?.trim() ||
+      options.evidence.length > 1000) {
+    throw new Error("Specify an exact --job-id, concise --evidence, and --confirm-abandon after checking for surviving work.");
+  }
+  const settled = settleUnknownJob(null, options["job-id"], {
+    disposition: "abandoned", evidence: options.evidence.trim(), confirmAbandon: true
+  });
+  if (!settled.settled) throw new Error("No matching unknown job was available for abandonment.");
+  outputResult(options.json ? settled : `Recorded operator abandonment for ${options["job-id"]}. Inspect status for the retained outcome.\n`, options.json);
 }
 
 async function main() {
@@ -1029,6 +1135,15 @@ async function main() {
   }
 
   switch (subcommand) {
+    case "grant-worktree":
+      handleGrantWorktree(argv);
+      break;
+    case "reconcile-job":
+      await handleReconcileJob(argv);
+      break;
+    case "abandon-unknown":
+      handleAbandonUnknown(argv);
+      break;
     case "setup":
       await handleSetup(argv);
       break;
@@ -1066,8 +1181,9 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`${message}\n`);
-  process.exitCode = 1;
-});
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
+  });
+}

@@ -3,14 +3,21 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import {
+  abandonBrokerStartup,
+  beginBrokerStartup,
+  clearBrokerSession as clearBrokerSessionRow,
+  getBrokerSession,
+  publishBrokerSession
+} from "./state.mjs";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
-import { resolveStateDir } from "./state.mjs";
 
-export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
-export const LOG_FILE_ENV = "CODEX_COMPANION_APP_SERVER_LOG_FILE";
-const BROKER_STATE_FILE = "broker.json";
+export const BROKER_STARTUP_LEASE_MS = 30_000;
+export const BROKER_HEARTBEAT_MS = 5_000;
+export const BROKER_IDLE_TIMEOUT_MS = 180_000;
 
 export function createBrokerSessionDir(prefix = "cxc-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -21,44 +28,119 @@ function connectToEndpoint(endpoint) {
   return net.createConnection({ path: target.path });
 }
 
-export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const ready = await new Promise((resolve) => {
-      const socket = connectToEndpoint(endpoint);
-      socket.on("connect", () => {
-        socket.end();
-        resolve(true);
-      });
-      socket.on("error", () => resolve(false));
-    });
-    if (ready) {
-      return true;
+export async function inspectBrokerEndpoint(endpoint, timeoutMs = 150, expectedEpoch = null) {
+  return new Promise((resolve) => {
+    let socket;
+    let connected = false;
+    let settled = false;
+    let buffer = "";
+    const finish = (state) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket?.destroy();
+      resolve(state);
+    };
+    const timer = setTimeout(() => finish("uncertain"), Math.max(1, timeoutMs));
+    try {
+      socket = connectToEndpoint(endpoint);
+    } catch {
+      finish("uncertain");
+      return;
     }
+    socket.setEncoding("utf8");
+    socket.on("connect", () => {
+      connected = true;
+      socket.write(`${JSON.stringify({ id: 1, method: "initialize", params: {} })}\n`);
+    });
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      if (buffer.length > 64 * 1024) {
+        finish("uncertain");
+        return;
+      }
+      const newline = buffer.indexOf("\n");
+      if (newline === -1) return;
+      try {
+        const message = JSON.parse(buffer.slice(0, newline));
+        const epoch = message.result?.brokerEpoch;
+        finish(message.id === 1 && !message.error && typeof epoch === "string" && (!expectedEpoch || epoch === expectedEpoch)
+          ? "ready"
+          : "uncertain");
+      } catch {
+        finish("uncertain");
+      }
+    });
+    socket.on("error", /** @param {Error & {code?: string}} error */ (error) => {
+      const absent = !connected && ["ENOENT", "ECONNREFUSED"].includes(error.code);
+      finish(absent ? "absent" : "uncertain");
+    });
+    socket.on("close", () => {
+      if (!settled) finish(connected ? "uncertain" : "absent");
+    });
+  });
+}
+
+export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000, expectedEpoch = null) {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (Date.now() < deadline) {
+    const state = await inspectBrokerEndpoint(endpoint, Math.min(150, deadline - Date.now()), expectedEpoch);
+    if (state === "ready") return true;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   return false;
 }
 
-export async function sendBrokerShutdown(endpoint) {
-  await new Promise((resolve) => {
+export async function sendBrokerShutdown(endpoint, brokerEpoch) {
+  return new Promise((resolve, reject) => {
     const socket = connectToEndpoint(endpoint);
     socket.setEncoding("utf8");
+    let buffer = "";
+    let settled = false;
+    const timeout = setTimeout(() => finish(reject, new Error("Timed out waiting for broker shutdown handshake.")), 2000);
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      socket.destroy();
+      callback(value);
+    };
     socket.on("connect", () => {
-      socket.write(`${JSON.stringify({ id: 1, method: "broker/shutdown", params: {} })}\n`);
+      socket.write(`${JSON.stringify({ id: 1, method: "broker/shutdown", params: { brokerEpoch } })}\n`);
     });
-    socket.on("data", () => {
-      socket.end();
-      resolve();
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline === -1) return;
+      let response;
+      try {
+        response = JSON.parse(buffer.slice(0, newline));
+      } catch (error) {
+        finish(reject, error);
+        return;
+      }
+      if (response.error) {
+        finish(reject, new Error(response.error.message ?? "Broker rejected shutdown."));
+      } else if (response.result?.brokerEpoch !== brokerEpoch) {
+        finish(reject, new Error("Broker shutdown response epoch does not match."));
+      } else {
+        finish(resolve, true);
+      }
     });
-    socket.on("error", resolve);
-    socket.on("close", resolve);
+    socket.on("error", (error) => finish(reject, error));
+    socket.on("close", () => {
+      if (!settled) finish(resolve, false);
+    });
   });
 }
 
-export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile, env = process.env }) {
+export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile, epoch, ownerId, generation, idleTimeoutMs, leaseMs, env = process.env }) {
   const logFd = fs.openSync(logFile, "a");
-  const child = spawn(process.execPath, [scriptPath, "serve", "--endpoint", endpoint, "--cwd", cwd, "--pid-file", pidFile], {
+  const child = spawn(process.execPath, [
+    scriptPath, "serve", "--endpoint", endpoint, "--cwd", cwd, "--pid-file", pidFile, "--log-file", logFile,
+    "--epoch", epoch, "--owner-id", ownerId, "--generation", String(generation),
+    "--lease-ms", String(leaseMs), "--idle-timeout-ms", String(idleTimeoutMs)
+  ], {
     cwd,
     env,
     detached: true,
@@ -69,63 +151,47 @@ export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile
   return child;
 }
 
-function resolveBrokerStateFile(cwd) {
-  return path.join(resolveStateDir(cwd), BROKER_STATE_FILE);
-}
-
 export function loadBrokerSession(cwd) {
-  const stateFile = resolveBrokerStateFile(cwd);
-  if (!fs.existsSync(stateFile)) {
-    return null;
-  }
-
-  try {
-    return JSON.parse(fs.readFileSync(stateFile, "utf8"));
-  } catch {
-    return null;
-  }
-}
-
-export function saveBrokerSession(cwd, session) {
-  const stateDir = resolveStateDir(cwd);
-  fs.mkdirSync(stateDir, { recursive: true });
-  fs.writeFileSync(resolveBrokerStateFile(cwd), `${JSON.stringify(session, null, 2)}\n`, "utf8");
-}
-
-export function clearBrokerSession(cwd) {
-  const stateFile = resolveBrokerStateFile(cwd);
-  if (fs.existsSync(stateFile)) {
-    fs.unlinkSync(stateFile);
-  }
-}
-
-async function isBrokerEndpointReady(endpoint) {
-  if (!endpoint) {
-    return false;
-  }
-  try {
-    return await waitForBrokerEndpoint(endpoint, 150);
-  } catch {
-    return false;
-  }
+  const session = getBrokerSession(cwd);
+  return session?.state === "running" ? session : null;
 }
 
 export async function ensureBrokerSession(cwd, options = {}) {
-  const existing = loadBrokerSession(cwd);
-  if (existing && (await isBrokerEndpointReady(existing.endpoint))) {
-    return existing;
+  const ownerId = crypto.randomUUID();
+  const leaseMs = options.leaseMs ?? BROKER_STARTUP_LEASE_MS;
+  const discoveryDeadline = options._discoveryDeadline ?? Date.now() + (options.timeoutMs ?? 2500);
+  const prior = getBrokerSession(cwd);
+  let expectedEpoch;
+  if (prior && ["running", "legacy"].includes(prior.state) && prior.leaseUntil <= Date.now()) {
+    if (!prior.endpoint || !prior.epoch) return null;
+    const endpointState = await inspectBrokerEndpoint(prior.endpoint, options.staleEndpointProbeMs ?? 250, prior.epoch);
+    if (endpointState === "ready") return prior;
+    if (endpointState !== "absent") return null;
+    expectedEpoch = prior.epoch;
+  } else if (prior?.state === "starting" && prior.leaseUntil <= Date.now()) {
+    // The generation CAS fences a delayed startup from publishing after replacement.
+    expectedEpoch = prior.epoch;
+  } else if (prior?.state === "failed") {
+    // Failed startups have no published endpoint; replace only the observed generation.
+    expectedEpoch = prior.epoch;
   }
+  const claim = beginBrokerStartup(cwd, { ownerId, leaseMs, expectedEpoch });
 
-  if (existing) {
-    teardownBrokerSession({
-      endpoint: existing.endpoint ?? null,
-      pidFile: existing.pidFile ?? null,
-      logFile: existing.logFile ?? null,
-      sessionDir: existing.sessionDir ?? null,
-      pid: existing.pid ?? null,
-      killProcess: options.killProcess ?? null
-    });
-    clearBrokerSession(cwd);
+  if (!claim.claimed) {
+    while (Date.now() < discoveryDeadline) {
+      const current = getBrokerSession(cwd);
+      if (current?.state === "running" && current.endpoint &&
+          await waitForBrokerEndpoint(current.endpoint, 150, current.epoch)) {
+        return current;
+      }
+      if (!current || current.epoch !== claim.epoch || current.state === "failed" || current.leaseUntil <= Date.now()) {
+        if (Date.now() >= discoveryDeadline) return null;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return ensureBrokerSession(cwd, { ...options, _discoveryDeadline: discoveryDeadline });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return null;
   }
 
   const sessionDir = createBrokerSessionDir();
@@ -133,77 +199,68 @@ export async function ensureBrokerSession(cwd, options = {}) {
   const endpoint = endpointFactory(sessionDir, options.platform);
   const pidFile = path.join(sessionDir, "broker.pid");
   const logFile = path.join(sessionDir, "broker.log");
-  const scriptPath =
-    options.scriptPath ??
-    fileURLToPath(new URL("../app-server-broker.mjs", import.meta.url));
-
+  const scriptPath = options.scriptPath ?? fileURLToPath(new URL("../app-server-broker.mjs", import.meta.url));
+  const idleTimeoutMs = options.idleTimeoutMs ?? Number(options.env?.CODEX_COMPANION_BROKER_IDLE_TIMEOUT_MS ?? BROKER_IDLE_TIMEOUT_MS);
   const child = spawnBrokerProcess({
-    scriptPath,
-    cwd,
-    endpoint,
-    pidFile,
-    logFile,
-    env: options.env ?? process.env
+    scriptPath, cwd, endpoint, pidFile, logFile, epoch: claim.epoch, ownerId, generation: claim.generation,
+    idleTimeoutMs, leaseMs, env: options.env ?? process.env
   });
 
-  const ready = await waitForBrokerEndpoint(endpoint, options.timeoutMs ?? 2000);
+  const ready = await waitForBrokerEndpoint(endpoint, options.timeoutMs ?? 2000, claim.epoch);
   if (!ready) {
-    teardownBrokerSession({
-      endpoint,
-      pidFile,
-      logFile,
-      sessionDir,
-      pid: child.pid ?? null,
-      killProcess: options.killProcess ?? null
-    });
+    abandonBrokerStartup(cwd, { ownerId, epoch: claim.epoch, generation: claim.generation });
     return null;
   }
 
-  const session = {
+  const candidate = {
     endpoint,
     pidFile,
     logFile,
     sessionDir,
-    pid: child.pid ?? null
+    pid: child.pid ?? null,
+    epoch: claim.epoch,
+    generation: claim.generation,
+    ownerId
   };
-  saveBrokerSession(cwd, session);
-  return session;
+  const published = publishBrokerSession(cwd, {
+    ownerId,
+    epoch: claim.epoch,
+    generation: claim.generation,
+    session: candidate,
+    leaseMs
+  });
+  if (!published.published) {
+    await sendBrokerShutdown(endpoint, claim.epoch).catch(() => {});
+    return null;
+  }
+  return published.session;
 }
 
-export function teardownBrokerSession({ endpoint = null, pidFile, logFile, sessionDir = null, pid = null, killProcess = null }) {
-  if (Number.isFinite(pid) && killProcess) {
-    try {
-      killProcess(pid);
-    } catch {
-      // Ignore missing or already-exited broker processes.
+export function clearBrokerSession(cwd, session) {
+  if (!session?.ownerId || !session?.epoch || !Number.isSafeInteger(session?.generation)) return false;
+  return clearBrokerSessionRow(cwd, {
+    ownerId: session.ownerId,
+    epoch: session.epoch,
+    generation: session.generation
+  });
+}
+
+export function clearBrokerSessionFiles(session) {
+  const target = session?.endpoint ? parseBrokerEndpoint(session.endpoint) : null;
+  if (target?.kind === "unix" && fs.existsSync(target.path)) {
+    try { fs.unlinkSync(target.path); } catch {}
+  }
+  for (const file of [session?.pidFile, session?.logFile]) {
+    if (file && fs.existsSync(file)) {
+      try { fs.unlinkSync(file); } catch {}
     }
   }
-
-  if (pidFile && fs.existsSync(pidFile)) {
-    fs.unlinkSync(pidFile);
+  const sessionDir = session?.sessionDir ?? null;
+  if (sessionDir && fs.existsSync(sessionDir)) {
+    try { fs.rmdirSync(sessionDir); } catch {}
   }
+}
 
-  if (logFile && fs.existsSync(logFile)) {
-    fs.unlinkSync(logFile);
-  }
-
-  if (endpoint) {
-    try {
-      const target = parseBrokerEndpoint(endpoint);
-      if (target.kind === "unix" && fs.existsSync(target.path)) {
-        fs.unlinkSync(target.path);
-      }
-    } catch {
-      // Ignore malformed or already-removed broker endpoints during teardown.
-    }
-  }
-
-  const resolvedSessionDir = sessionDir ?? (pidFile ? path.dirname(pidFile) : logFile ? path.dirname(logFile) : null);
-  if (resolvedSessionDir && fs.existsSync(resolvedSessionDir)) {
-    try {
-      fs.rmdirSync(resolvedSessionDir);
-    } catch {
-      // Ignore non-empty or missing directories.
-    }
-  }
+export function teardownBrokerSession({ endpoint = null, pidFile = null, logFile = null, sessionDir = null }) {
+  clearBrokerSessionFiles({ endpoint, pidFile, logFile, sessionDir });
 }

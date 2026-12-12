@@ -202,10 +202,11 @@ test("internal docs use task terminology for rescue runs", () => {
   assert.match(promptRecipes, /## Narrow Fix/);
 });
 
-test("hooks keep session-end cleanup and stop gating enabled", () => {
+test("hooks keep session detach, compaction recovery and stop gating enabled", () => {
   const source = read("hooks/hooks.json");
   assert.match(source, /SessionStart/);
   assert.match(source, /SessionEnd/);
+  assert.match(source, /PreCompact/);
   assert.match(source, /stop-review-gate-hook\.mjs/);
   assert.match(source, /session-lifecycle-hook\.mjs/);
 });

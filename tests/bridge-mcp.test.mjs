@@ -1,0 +1,635 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
+import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+
+const server = fileURLToPath(new URL("../plugins/codex/scripts/bridge-mcp.mjs", import.meta.url));
+const stateModule = new URL("../plugins/codex/scripts/lib/state.mjs", import.meta.url);
+const trackedModule = new URL("../plugins/codex/scripts/lib/tracked-jobs.mjs", import.meta.url);
+const nativeModule = new URL("../plugins/codex/scripts/lib/codex.mjs", import.meta.url);
+const brokerModule = new URL("../plugins/codex/scripts/lib/broker-lifecycle.mjs", import.meta.url);
+const companion = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
+const hook = fileURLToPath(new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url));
+
+function checkedGit(cwd, ...args) {
+  const result = run("git", args, { cwd });
+  assert.equal(result.status, 0, result.stderr);
+}
+
+function fixture(t, behavior, isolatedNative = false) {
+  const root = fs.realpathSync(makeTempDir("codex-bridge-test-"));
+  const repo = fs.mkdtempSync(path.join(root, "repo-"));
+  const binDir = fs.mkdtempSync(path.join(root, "bin-"));
+  const stateDir = fs.mkdtempSync(path.join(root, "data-"));
+  const other = path.join(root, "other");
+  const unrelated = path.join(root, "unrelated");
+  fs.mkdirSync(unrelated);
+  initGitRepo(repo);
+  checkedGit(repo, "commit", "--allow-empty", "-m", "baseline");
+  checkedGit(repo, "worktree", "add", "-b", "other", other);
+  initGitRepo(unrelated);
+  checkedGit(unrelated, "commit", "--allow-empty", "-m", "unrelated baseline");
+  installFakeCodex(binDir, behavior);
+  const env = {
+    ...buildEnv(binDir),
+    CODEX_COMPANION_STATE_DIR: stateDir,
+    FAKE_CODEX_PER_WORKTREE: isolatedNative ? "1" : "0",
+    CLAUDE_CODE_SESSION_ID: "session-a",
+    CODEX_COMPANION_ALLOW_WRITE: "0",
+    CODEX_HOME: fs.mkdtempSync(path.join(root, "native-"))
+  };
+  delete env.CODEX_COMPANION_APP_SERVER_ENDPOINT;
+  const clients = new Set();
+
+  function lifecycle(event, cwd = repo, session = "session-a") {
+    const result = run(process.execPath, [hook, event], {
+      cwd, env, input: JSON.stringify({ hook_event_name: event, cwd, session_id: session })
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  }
+
+  function grant(cwd = repo, session = "session-a", profile = "read-only") {
+    const result = run(process.execPath, [companion, "grant-worktree", "--cwd", cwd,
+      "--session", session, "--profile", profile, "--json"], { cwd: repo, env });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  }
+
+  function shutdown(cwd) {
+    const cleanup = run(process.execPath, ["--input-type=module", "-e", `
+      import { setTimeout as delay } from "node:timers/promises";
+      import { loadBrokerSession, sendBrokerShutdown } from ${JSON.stringify(brokerModule.href)};
+      const cwd = process.cwd();
+      const session = loadBrokerSession(cwd);
+      if (session) {
+        if (!await sendBrokerShutdown(session.endpoint, session.epoch)) throw Error("No broker shutdown acknowledgement");
+        const deadline = Date.now() + 3000;
+        while (loadBrokerSession(cwd)?.epoch === session.epoch) {
+          if (Date.now() >= deadline) throw Error("Broker did not clear its exact lease");
+          await delay(50);
+        }
+      }
+    `], { cwd, env });
+    assert.equal(cleanup.status, 0, cleanup.stderr);
+  }
+
+  async function connect(cwd = repo, session = "session-a", allowWrite = "0") {
+    const child = spawn(process.execPath, [server], {
+      cwd, env: { ...env, CLAUDE_CODE_SESSION_ID: session, CODEX_COMPANION_ALLOW_WRITE: allowWrite }
+    });
+    clients.add(child);
+    const pending = new Map();
+    const lines = createInterface({ input: child.stdout });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    lines.on("line", (line) => {
+      const message = JSON.parse(line);
+      pending.get(message.id)?.resolve(message);
+    });
+    child.on("exit", () => {
+      clients.delete(child);
+      for (const { reject } of pending.values()) reject(new Error(`MCP server exited: ${stderr}`));
+    });
+    let nextId = 0;
+    async function request(method, params) {
+      const id = ++nextId;
+      try {
+        return await new Promise((resolve, reject) => {
+          pending.set(id, { resolve, reject });
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        });
+      } finally {
+        pending.delete(id);
+      }
+    }
+    const initialized = await request("initialize", { protocolVersion: "2025-11-25", capabilities: {},
+      clientInfo: { name: "test", version: "1" } });
+    assert.equal(initialized.result.protocolVersion, "2025-11-25");
+    child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+    return {
+      async call(name, args) {
+        const response = await request("tools/call", { name, arguments: args });
+        assert.ok(response.result, JSON.stringify(response));
+        return response.result;
+      },
+      close: () => child.stdin.end(),
+      sendAndDisconnect(name, args) {
+        const id = ++nextId;
+        child.stdin.end(JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call",
+          params: { name, arguments: args } }) + "\n");
+      }
+    };
+  }
+
+  t.after(async () => {
+    await Promise.all([...clients].map(child => new Promise(resolve => {
+      if (child.exitCode !== null || child.signalCode !== null) return resolve();
+      child.once("close", resolve);
+      child.kill();
+    })));
+    for (const cwd of [repo, other, unrelated]) if (fs.existsSync(cwd)) shutdown(cwd);
+    fs.rmSync(root, { force: true, recursive: true, maxRetries: 3, retryDelay: 100 });
+  });
+  return { root, repo, other, unrelated, stateDir, lifecycle, connect, grant, shutdown, env, fakeStateFile: path.join(binDir, "fake-codex-state.json") };
+}
+
+const start = (worktree, overrides = {}) => ({
+  requestId: "request-1", worktree, taskKey: "synthetic-task", role: "reviewer",
+  permissionProfile: "read-only", prompt: "Review the disposable repository.", ...overrides
+});
+
+async function data(client, name, args) {
+  const result = await client.call(name, args);
+  assert.equal(result.isError, undefined, JSON.stringify(result));
+  return result.structuredContent;
+}
+
+test("structured delegation survives a lost client reply, compaction and exact resume", { timeout: 25_000 }, async (t) => {
+  const { repo, connect, lifecycle, grant } = fixture(t);
+  lifecycle("SessionStart");
+  grant();
+  const original = await connect();
+  original.sendAndDisconnect("start", start(repo));
+  const observer = await connect();
+  const admitted = await (async () => {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      const { jobs } = await data(observer, "list", {});
+      if (jobs[0]) return jobs[0];
+      await delay(50);
+    }
+    assert.fail("Detached request was not admitted");
+  })();
+  observer.close();
+
+  const compact = lifecycle("PreCompact");
+  assert.match(compact, new RegExp(admitted.jobId));
+  assert.doesNotMatch(compact, /disposable repository/);
+  lifecycle("SessionEnd");
+  const recoveredContext = lifecycle("SessionStart");
+  assert.match(JSON.parse(recoveredContext).hookSpecificOutput.additionalContext, new RegExp(admitted.jobId));
+
+  const recovered = await connect();
+  const duplicate = await data(recovered, "start", start(repo));
+  assert.equal(duplicate.admitted, false);
+  assert.equal(duplicate.jobId, admitted.jobId);
+  assert.equal((await recovered.call("start", start(repo, { prompt: "Different input" }))).isError, true);
+
+  const first = await data(recovered, "wait", { jobId: admitted.jobId, timeoutMs: 12_000 });
+  assert.equal(first.status, "completed", JSON.stringify(first));
+  assert.ok(first.threadId);
+  assert.ok(first.turnId);
+  assert.ok(first.sourceCut.head);
+  const result = await data(recovered, "result", { jobId: first.jobId });
+  assert.equal(result.outcome, "completed");
+  assert.equal(result.usage ?? null, null);
+  const log = await data(recovered, "read_log", { jobId: first.jobId, offset: 0 });
+  assert.ok(log.nextOffset > 0);
+  assert.equal((await data(recovered, "ack", { jobId: first.jobId })).acknowledged, true);
+
+  const resumed = await data(recovered, "resume", { jobId: first.jobId, requestId: "request-2", prompt: "Follow up." });
+  const second = await data(recovered, "wait", { jobId: resumed.jobId, timeoutMs: 12_000 });
+  assert.equal(second.status, "completed");
+  assert.equal(second.threadId, first.threadId);
+  assert.notEqual(second.turnId, first.turnId);
+});
+
+test("MCP rejects scope escape, privilege escalation and another session's job", { timeout: 15_000 }, async (t) => {
+  const { root, repo, other, unrelated, stateDir, connect, lifecycle, grant } = fixture(t);
+  const outside = path.join(repo, "outside");
+  fs.symlinkSync(other, outside, "dir");
+  lifecycle("SessionStart");
+  grant();
+  lifecycle("SessionStart", repo, "session-b");
+  grant(repo, "session-b");
+  lifecycle("SessionStart", other);
+  const owner = await connect();
+  for (const worktree of [other, unrelated, outside, path.join(repo, "..") + "/../", "relative"]) {
+    assert.equal((await owner.call("start", start(worktree))).isError, true);
+  }
+  assert.equal((await owner.call("start", start(repo, { permissionProfile: "workspace-write" }))).isError, true);
+  const writeEnabled = await connect(repo, "session-a", "1");
+  const reviewerWrite = await writeEnabled.call("start", start(repo, { permissionProfile: "workspace-write" }));
+  assert.match(reviewerWrite.content[0].text, /reviewer role requires read-only/);
+  assert.equal((await owner.call("start", start(repo, { shell: "echo ignored" }))).isError, true);
+
+  const job = await data(owner, "start", start(repo));
+  const otherSession = await connect(repo, "session-b");
+  const sameCoordinatorElsewhere = await connect(other);
+  assert.deepEqual((await data(otherSession, "list", {})).jobs, []);
+  assert.equal((await otherSession.call("get", { jobId: job.jobId })).isError, true);
+  assert.equal((await otherSession.call("cancel", { jobId: job.jobId, operationId: "cancel-1" })).isError, true);
+  assert.equal((await data(sameCoordinatorElsewhere, "get", { jobId: job.jobId })).jobId, job.jobId);
+  assert.equal((await sameCoordinatorElsewhere.call("start", start(other))).isError, true);
+  assert.equal((await data(owner, "wait", { jobId: job.jobId, timeoutMs: 8000 })).status, "completed");
+  const log = fs.readdirSync(stateDir, { recursive: true })
+    .find((entry) => path.basename(entry) === `${job.jobId}.log`);
+  assert.ok(log);
+  const secret = path.join(root, "outside-log");
+  fs.writeFileSync(secret, "restricted-fixture-marker");
+  fs.unlinkSync(path.join(stateDir, log));
+  fs.symlinkSync(secret, path.join(stateDir, log));
+  const readAttempt = await owner.call("read_log", { jobId: job.jobId, offset: 0 });
+  assert.equal(readAttempt.isError, true);
+  assert.doesNotMatch(JSON.stringify(readAttempt), /restricted-fixture-marker/);
+  lifecycle("SessionEnd");
+  assert.equal((await owner.call("list", {})).isError, true);
+});
+
+test("concurrent MCP admission and exact controls replay only their durable result", { timeout: 15_000 }, async (t) => {
+  const { repo, connect, lifecycle, grant } = fixture(t, "interruptible-slow-task");
+  lifecycle("SessionStart");
+  grant();
+  const first = await connect();
+  const second = await connect();
+  const starts = await Promise.all([
+    data(first, "start", start(repo)),
+    data(second, "start", start(repo))
+  ]);
+  assert.equal(starts[0].jobId, starts[1].jobId);
+  assert.equal(starts.filter((job) => job.admitted).length, 1);
+  assert.equal((await second.call("start", start(repo, { requestId: "conflicting-request" }))).isError, true);
+
+  const { jobId } = starts[0];
+  const deadline = Date.now() + 4000;
+  let job = await data(first, "get", { jobId });
+  while (!job.turnId && Date.now() < deadline) {
+    await delay(50);
+    job = await data(first, "get", { jobId });
+  }
+  assert.ok(job.turnId);
+  const steer = { jobId, operationId: "steer-1", prompt: "Keep the work read-only." };
+  assert.equal((await data(first, "steer", steer)).steer, "accepted");
+  assert.equal((await data(second, "steer", steer)).steer, "accepted");
+  assert.equal((await second.call("steer", { ...steer, prompt: "Different steer" })).isError, true);
+
+  await data(first, "cancel", { jobId, operationId: "cancel-1" });
+  const result = await data(second, "wait", { jobId, timeoutMs: 8000 });
+  assert.equal(result.status, "cancelled");
+  assert.equal((await data(second, "result", { jobId })).nativeStatus, "interrupted");
+  assert.equal((await data(second, "cancel", { jobId, operationId: "cancel-1" })).status, "cancelled");
+  assert.equal((await data(second, "steer", steer)).steer, "accepted");
+});
+
+test("provider text stays in explicit result reads and cannot dispatch from a hook", { timeout: 15_000 }, async (t) => {
+  const { repo, connect, lifecycle, grant } = fixture(t, "provider-injection-text");
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const { jobId } = await data(client, "start", start(repo));
+  assert.equal((await data(client, "wait", { jobId, timeoutMs: 8000 })).status, "completed");
+  const result = await data(client, "result", { jobId });
+  assert.match(result.modelOutput, /fixture-secret-marker/);
+
+  for (const context of [
+    lifecycle("PreCompact"),
+    lifecycle("SessionStart"),
+    JSON.stringify(await data(client, "get", { jobId })),
+    JSON.stringify(await data(client, "list", {}))
+  ]) {
+    assert.match(context, new RegExp(jobId));
+    assert.doesNotMatch(context, /fixture-secret-marker|workspace-write/);
+  }
+  assert.equal((await data(client, "list", {})).jobs.length, 1);
+});
+
+test("cancel before native IDs can retry once the exact turn becomes available", { timeout: 15_000 }, async (t) => {
+  const { repo, connect, lifecycle, fakeStateFile, grant } = fixture(t, "delayed-interruptible-turn-reply");
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const { jobId } = await data(client, "start", start(repo));
+
+  let nativeTurn;
+  const launchDeadline = Date.now() + 5000;
+  while (!nativeTurn && Date.now() < launchDeadline) {
+    try {
+      nativeTurn = JSON.parse(fs.readFileSync(fakeStateFile, "utf8")).lastTurnStart;
+    } catch (error) {
+      if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+    }
+    if (!nativeTurn) await delay(20);
+  }
+  assert.ok(nativeTurn, "fake Codex received turn/start");
+
+  const first = await data(client, "cancel", { jobId, operationId: "before-native-reply" });
+  assert.equal(first.status, "running");
+  assert.equal(first.interrupt, "not-attempted");
+  assert.equal(first.turnId, null);
+  fs.writeFileSync(`${fakeStateFile}.release-turn`, "release\n");
+
+  let running = await data(client, "get", { jobId });
+  const replyDeadline = Date.now() + 5000;
+  while (!running.turnId && Date.now() < replyDeadline) {
+    await delay(50);
+    running = await data(client, "get", { jobId });
+  }
+  assert.equal(running.threadId, nativeTurn.threadId);
+  assert.equal(running.turnId, nativeTurn.turnId);
+  const retry = await data(client, "cancel", { jobId, operationId: "after-native-reply" });
+  assert.equal(retry.interrupt, "accepted");
+  assert.equal((await data(client, "wait", { jobId, timeoutMs: 5000 })).status, "cancelled");
+  assert.equal((await data(client, "cancel", { jobId, operationId: "after-native-reply" })).interrupt, "accepted");
+  assert.deepEqual(JSON.parse(fs.readFileSync(fakeStateFile, "utf8")).lastInterrupt, {
+    threadId: nativeTurn.threadId, turnId: nativeTurn.turnId
+  });
+});
+
+test("shared store scopes writer exclusion while separately granted brokers make progress", { timeout: 30_000 }, async (t) => {
+  const { repo, other, unrelated, connect, lifecycle, grant } = fixture(t, "interruptible-slow-task", true);
+  lifecycle("SessionStart");
+  for (const cwd of [repo, other, unrelated]) grant(cwd, "session-a", "workspace-write");
+  const owner = await connect(repo, "session-a", "1");
+  const writable = { role: "implementer", permissionProfile: "workspace-write", taskKey: "alpha" };
+  const main = await data(owner, "start", start(repo, { ...writable, requestId: "main" }));
+  assert.equal((await owner.call("start", start(other, {
+    ...writable, requestId: "same-task", role: "another-writer"
+  }))).isError, true);
+  assert.equal((await owner.call("start", start(repo, {
+    ...writable, requestId: "same-worktree", taskKey: "beta"
+  }))).isError, true);
+
+  const [sibling, separate] = await Promise.all([
+    data(owner, "start", start(other, { ...writable, requestId: "sibling", taskKey: "beta" })),
+    data(owner, "start", start(unrelated, { ...writable, requestId: "separate" }))
+  ]);
+  const jobs = [main, sibling, separate];
+  const activeDeadline = Date.now() + 4000;
+  let active;
+  do {
+    active = await Promise.all(jobs.map(job => data(owner, "get", { jobId: job.jobId })));
+    if (active.every(job => job.status === "running" && job.turnId)) break;
+    await delay(50);
+  } while (Date.now() < activeDeadline);
+  assert.ok(active.every(job => job.status === "running" && job.turnId),
+    "all three worktree brokers progressed to native turns concurrently");
+
+  let page = await data(owner, "list", { limit: 1 });
+  const discovered = [];
+  while (page.jobs.length) {
+    discovered.push(...page.jobs);
+    if (!page.nextCursor) break;
+    assert.ok(discovered.length < 4, "cursor advances");
+    page = await data(owner, "list", { limit: 1, cursor: page.nextCursor });
+  }
+  assert.deepEqual(new Set(discovered.map(j => j.jobId)), new Set([main.jobId, sibling.jobId, separate.jobId]));
+  assert.equal(new Set(discovered.map(j => j.worktreeId)).size, 3);
+  assert.equal(new Set(discovered.map(j => j.repositoryId)).size, 2);
+  assert.ok(discovered.every(j => j.role === "implementer" && j.taskKey));
+
+  for (const job of jobs) {
+    const outcome = await data(owner, "wait", { jobId: job.jobId, timeoutMs: 12000 });
+    assert.equal(outcome.status, "completed");
+    assert.ok(outcome.threadId && outcome.turnId);
+  }
+  const compact = lifecycle("PreCompact");
+  assert.match(compact, new RegExp(main.jobId));
+  assert.match(compact, new RegExp(sibling.jobId));
+  lifecycle("SessionEnd");
+  lifecycle("SessionStart");
+  const resumed = await connect(other, "session-a", "1");
+  for (const job of jobs) {
+    assert.equal((await data(resumed, "result", { jobId: job.jobId })).status, "completed");
+  }
+});
+
+test("a reused worktree path requires a new operator grant", { timeout: 20_000 }, async (t) => {
+  const { repo, other, connect, lifecycle, grant, shutdown } = fixture(t);
+  lifecycle("SessionStart");
+  grant(other);
+  const owner = await connect();
+  const original = await data(owner, "start", start(other));
+  assert.equal((await data(owner, "wait", { jobId: original.jobId, timeoutMs: 8000 })).status, "completed");
+  shutdown(other);
+  checkedGit(repo, "worktree", "remove", other);
+  checkedGit(repo, "worktree", "add", other, "other");
+  assert.equal((await owner.call("start", start(other, { requestId: "replacement" }))).isError, true);
+  assert.equal((await owner.call("resume", { jobId: original.jobId, requestId: "stale-resume", prompt: "Follow up." })).isError, true);
+  assert.equal((await data(owner, "result", { jobId: original.jobId })).status, "completed");
+  assert.equal((await data(owner, "ack", { jobId: original.jobId })).acknowledged, true);
+  grant(other);
+  const replacement = await data(owner, "start", start(other, { requestId: "replacement" }));
+  assert.notEqual(replacement.worktreeId, original.worktreeId);
+  assert.equal((await data(owner, "wait", { jobId: replacement.jobId, timeoutMs: 8000 })).status, "completed");
+});
+
+function simulation(cwd, env, source) {
+  return run(process.execPath, ["--input-type=module", "-e", `
+    import * as state from ${JSON.stringify(stateModule.href)};
+    const cwd = process.cwd();
+    const ownerSessionId = "session-a";
+    function admit(jobId) {
+      const session = state.getSessionOwner(cwd, ownerSessionId);
+      const scope = state.getWorktreeGrant(cwd, ownerSessionId);
+      return state.admitJob(cwd, {
+        requestId: jobId, taskKey: jobId, role: "reviewer", ownerSessionId,
+        ownerSessionGeneration: session.generation, worktreeRoot: cwd,
+        repositoryId: scope.repositoryId, worktreeId: scope.worktreeId,
+        grantGeneration: scope.grant.grantGeneration,
+        job: { id: jobId, workspaceRoot: cwd, sessionId: ownerSessionId, permissionProfile: "read-only", write: false },
+        request: { cwd, delegated: true, prompt: "Read synthetic input." }
+      }).job;
+    }
+    ${source}
+  `], { cwd, env });
+}
+
+function ageUnsettledJob(cwd, env, id) {
+  const result = run(process.execPath, ["--input-type=module", "-e", `
+    import { DatabaseSync } from "node:sqlite";
+    import { resolveStateFile } from ${JSON.stringify(stateModule.href)};
+    const db = new DatabaseSync(resolveStateFile(process.cwd()));
+    const older = Date.now() - 90_000;
+    const updated = db.prepare("UPDATE jobs SET updated_at = ?, heartbeat_at = ? WHERE id = ?")
+      .run(new Date(older).toISOString(), older, ${JSON.stringify(id)});
+    if (updated.changes !== 1) throw Error("Missing test job");
+    db.close();
+  `], { cwd, env });
+  assert.equal(result.status, 0, result.stderr);
+}
+
+test("unclaimed launch intent and older unread results survive paginated recovery", { timeout: 20_000 }, async (t) => {
+  const { repo, other, env, connect, lifecycle, grant, fakeStateFile } = fixture(t);
+  lifecycle("SessionStart");
+  grant();
+  grant(other);
+  const disappeared = simulation(repo, env, 'admit("before-spawn"); process.exit(73);');
+  assert.equal(disappeared.status, 73, disappeared.stderr);
+  ageUnsettledJob(repo, env, "before-spawn");
+  for (const cwd of [repo, other]) {
+    const seeded = simulation(cwd, env, `
+      for (let i = 0; i < 7; i++) {
+        const job = admit("unread-" + ${JSON.stringify(path.basename(cwd))} + "-" + i);
+        const ownerId = "fixture-worker-" + i;
+        const claim = state.claimJob(cwd, job.id, ownerId);
+        if (!claim.claimed) throw Error("Fixture claim failed");
+        state.updateJob(cwd, job.id, { status: "completed", completedAt: new Date().toISOString(),
+          result: { rawOutput: "retained fixture result" } }, { ownerId, ownerGeneration: claim.ownerGeneration, authoritativeTerminal: true });
+      }
+    `);
+    assert.equal(seeded.status, 0, seeded.stderr);
+  }
+  lifecycle("SessionEnd");
+  assert.match(lifecycle("SessionStart"), /before-spawn/);
+  const client = await connect(other);
+  let page = await data(client, "list", { limit: 3 });
+  assert.equal(page.jobs[0].jobId, "before-spawn");
+  assert.equal(page.jobs[0].status, "unknown");
+  const seen = new Set();
+  for (;;) {
+    for (const job of page.jobs) {
+      assert.ok(!seen.has(job.jobId), "cursor does not return the same job twice");
+      seen.add(job.jobId);
+    }
+    if (!page.nextCursor) break;
+    assert.ok(seen.size <= 15);
+    page = await data(client, "list", { limit: 3, cursor: page.nextCursor });
+  }
+  assert.equal(seen.size, 15);
+  const settled = await data(client, "reconcile", { jobId: "before-spawn" });
+  assert.equal(settled.disposition, "not-dispatched");
+  assert.equal(fs.existsSync(fakeStateFile), false);
+});
+
+test("native task and review starts stop before dispatch when authorization fails", async (t) => {
+  const { repo, env, fakeStateFile } = fixture(t);
+  const checked = simulation(repo, env, `
+    import assert from "node:assert/strict";
+    import { runAppServerReview, runAppServerTurn } from ${JSON.stringify(nativeModule.href)};
+    let checks = 0;
+    const beforeTurnStart = ({ threadId }) => {
+      assert.ok(threadId);
+      checks++;
+      throw new Error("Dispatch denied by fixture");
+    };
+    const refused = { message: "Dispatch denied by fixture", requestNotSent: true };
+    await assert.rejects(runAppServerTurn(cwd, {
+      prompt: "Read a synthetic fixture.", sandbox: "read-only", beforeTurnStart
+    }), refused);
+    await assert.rejects(runAppServerReview(cwd, {
+      target: { type: "uncommittedChanges" }, beforeTurnStart
+    }), refused);
+    assert.equal(checks, 2);
+  `);
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(fakeStateFile, "utf8")).nextTurnId, 1);
+});
+
+test("expired writer cannot dispatch or admit a replacement until it proves no native start", async (t) => {
+  const { repo, env, fakeStateFile } = fixture(t);
+  const checked = simulation(repo, env, `
+    import assert from "node:assert/strict";
+    import { DatabaseSync } from "node:sqlite";
+    import { runTrackedJob } from ${JSON.stringify(trackedModule.href)};
+    import { runAppServerTurn } from ${JSON.stringify(nativeModule.href)};
+    const job = { id: "suspended-writer", workspaceRoot: cwd, write: true };
+    const replacement = { ...job, id: "replacement-writer" };
+    const start = (id, ownerContext) => runAppServerTurn(cwd, {
+      prompt: "Edit a synthetic fixture.", sandbox: "workspace-write",
+      beforeTurnStart() {
+        const { authorized, reason } = state.authorizeJobDispatch(cwd, id, ownerContext);
+        if (!authorized) throw new Error(reason);
+      }
+    });
+    await assert.rejects(runTrackedJob(job, async (ownerContext) => {
+      const db = new DatabaseSync(state.resolveStateFile(cwd));
+      db.prepare("UPDATE jobs SET heartbeat_at=? WHERE id=?").run(Date.now() - 90_000, job.id);
+      db.close();
+      const lateProgress = state.updateJob(cwd, job.id, { phase: "late-progress" }, ownerContext);
+      assert.equal(lateProgress.updated, false);
+      assert.equal(lateProgress.job.status, "unknown");
+      assert.throws(() => state.settleUnknownJob(cwd, job.id, {
+        disposition: "abandoned", evidence: "Our fixture cannot prove quiescence", confirmAbandon: true
+      }), /claimed/);
+      assert.throws(() => state.upsertJob(cwd, replacement), /unresolved writer/);
+      return start(job.id, ownerContext);
+    }), { message: "not-running", requestNotSent: true });
+    assert.equal(state.getJob(cwd, job.id).status, "failed");
+    const result = await runTrackedJob(replacement, async (ownerContext) => {
+      const native = await start(replacement.id, ownerContext);
+      return { exitStatus: native.status, terminalStatus: native.turn.status,
+        threadId: native.threadId, turnId: native.turnId };
+    });
+    assert.equal(result.terminalStatus, "completed");
+    assert.equal(state.getJob(cwd, replacement.id).status, "completed");
+  `);
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(fakeStateFile, "utf8")).turnStartCount, 1);
+});
+
+test("log append failure preserves the tracked native terminal receipt", (t) => {
+  const { repo, env } = fixture(t);
+  const completed = simulation(repo, env, `
+    import assert from "node:assert/strict";
+    import fs from "node:fs";
+    import { createJobLogFile, runTrackedJob } from ${JSON.stringify(trackedModule.href)};
+    const job = { id: "log-write-failure", workspaceRoot: cwd, title: "Test log failure" };
+    const logFile = createJobLogFile(cwd, job.id, job.title);
+    const execution = { exitStatus: 0, terminalStatus: "completed", threadId: "thread-exact",
+      turnId: "turn-exact", payload: { rawOutput: "retained" }, rendered: "retained" };
+    const returned = await runTrackedJob(job, async () => {
+      fs.unlinkSync(logFile);
+      fs.mkdirSync(logFile);
+      return execution;
+    }, { logFile });
+    const saved = state.getJob(cwd, job.id);
+    assert.deepEqual(returned, execution);
+    assert.equal(saved.status, "completed");
+    assert.equal(saved.threadId, execution.threadId);
+    assert.equal(saved.turnId, execution.turnId);
+    assert.deepEqual(saved.result, execution.payload);
+  `);
+  assert.equal(completed.status, 0, completed.stderr);
+  assert.match(completed.stderr, /Job log write failed/);
+});
+
+for (const stage of ["native-start", "native-completion"]) {
+  test(`reconcile exact terminal outcome after worker exits at ${stage}`, { timeout: 20_000 }, async (t) => {
+    const { repo, env, connect, lifecycle, grant } = fixture(t, stage === "native-start" ? "interruptible-slow-task" : undefined);
+    lifecycle("SessionStart");
+    grant();
+    const jobId = `crash-${stage}`;
+    const crashed = simulation(repo, env, `
+      import { createJobProgressUpdater, runTrackedJob } from ${JSON.stringify(trackedModule.href)};
+      import { runAppServerTurn } from ${JSON.stringify(nativeModule.href)};
+      const job = admit(${JSON.stringify(jobId)});
+      await runTrackedJob(job, async (ownerContext) => {
+        const progress = createJobProgressUpdater(cwd, job.id, { ownerContext });
+        const result = await runAppServerTurn(cwd, {
+          prompt: "Read a synthetic fixture.", sandbox: "read-only", persistThread: true,
+          durable: true, requireBroker: true, expectedWorkspace: cwd,
+          onProgress(event) {
+            progress(event);
+            if (${JSON.stringify(stage)} === "native-start" && event?.turnId) process.exit(74);
+          }
+        });
+        if (result.turn?.status !== "completed") throw Error("No native completion witness");
+        process.exit(75);
+      });
+    `);
+    assert.equal(crashed.status, stage === "native-start" ? 74 : 75, crashed.stderr);
+    ageUnsettledJob(repo, env, jobId);
+    const client = await connect();
+    const unknown = await data(client, "get", { jobId });
+    assert.equal(unknown.status, "unknown");
+    assert.ok(unknown.threadId && unknown.turnId);
+    const deadline = Date.now() + 10000;
+    let observed;
+    do {
+      observed = await data(client, "reconcile", { jobId });
+      if (observed.status === "unknown") await delay(350);
+    } while (observed.status === "unknown" && Date.now() < deadline);
+    assert.equal(observed.status, "completed");
+    assert.equal(observed.threadId, unknown.threadId);
+    assert.equal(observed.turnId, unknown.turnId);
+    assert.equal(observed.disposition, "native-terminal");
+    assert.match((await data(client, "result", { jobId })).modelOutput, /Handled the requested task/);
+  });
+}

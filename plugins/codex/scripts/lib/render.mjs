@@ -344,6 +344,12 @@ export function renderStatusReport(report) {
     lines.push("");
   }
 
+  if (report.unknown?.length) {
+    lines.push("Unknown outcomes:");
+    for (const job of report.unknown) pushJobDetails(lines, job, { showLog: true });
+    lines.push("");
+  }
+
   if (report.latestFinished) {
     lines.push("Latest finished:");
     pushJobDetails(lines, report.latestFinished, {
@@ -362,7 +368,7 @@ export function renderStatusReport(report) {
       });
     }
     lines.push("");
-  } else if (report.running.length === 0 && !report.latestFinished) {
+  } else if (report.running.length === 0 && !report.unknown?.length && !report.latestFinished) {
     lines.push("No jobs recorded yet.", "");
   }
 

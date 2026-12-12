@@ -1,9 +1,24 @@
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
 import process from "node:process";
 
-import { readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, writeJobFile } from "./state.mjs";
+import {
+  claimJob,
+  getJob,
+  heartbeatJob,
+  resolveJobLogFile,
+  updateJob,
+  upsertJob
+} from "./state.mjs";
 
 export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
+
+// Per-job retention ceilings: 512 KiB of log, 192 KiB of result JSON, 64 KiB rendered text.
+export const MAX_JOB_LOG_BYTES = 512 * 1024;
+export const MAX_JOB_RESULT_BYTES = 192 * 1024;
+export const MAX_JOB_RENDERED_BYTES = 64 * 1024;
+const LOG_TRUNCATION_MARKER = "\n[log truncated at 524288 bytes]\n";
 
 export function nowIso() {
   return new Date().toISOString();
@@ -38,19 +53,195 @@ export function appendLogLine(logFile, message) {
   if (!logFile || !normalized) {
     return;
   }
-  fs.appendFileSync(logFile, `[${nowIso()}] ${normalized}\n`, "utf8");
+  appendBoundedLog(logFile, `[${nowIso()}] ${normalized}\n`);
 }
 
 export function appendLogBlock(logFile, title, body) {
   if (!logFile || !body) {
     return;
   }
-  fs.appendFileSync(logFile, `\n[${nowIso()}] ${title}\n${String(body).trimEnd()}\n`, "utf8");
+  appendBoundedLog(logFile, `\n[${nowIso()}] ${title}\n${String(body).trimEnd()}\n`);
+}
+
+function safeLogPath(logFile) {
+  const resolved = path.resolve(logFile);
+  const jobsDir = path.dirname(resolved);
+  const jobsRoot = path.dirname(jobsDir);
+  const stateDir = path.dirname(jobsRoot);
+  if (!/^[a-f0-9]{64}$/.test(path.basename(jobsDir)) || path.basename(jobsRoot) !== "jobs" || path.basename(resolved) !== path.basename(logFile)) {
+    throw new Error("Job log path is outside the private jobs directory.");
+  }
+  const stateStat = fs.lstatSync(stateDir);
+  const jobsRootStat = fs.lstatSync(jobsRoot);
+  const jobsStat = fs.lstatSync(jobsDir);
+  if (!stateStat.isDirectory() || stateStat.isSymbolicLink() || (stateStat.mode & 0o077) !== 0 ||
+      !jobsRootStat.isDirectory() || jobsRootStat.isSymbolicLink() || (jobsRootStat.mode & 0o077) !== 0 ||
+      !jobsStat.isDirectory() || jobsStat.isSymbolicLink() || (jobsStat.mode & 0o077) !== 0) {
+    throw new Error("Job log directories must be regular directories.");
+  }
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.log$/.test(path.basename(resolved))) {
+    throw new Error("Job log filename is invalid.");
+  }
+  return resolved;
+}
+
+function acquireLogLock(logFile) {
+  const lockFile = `${logFile}.lock`;
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockFile, "wx", 0o600);
+      fs.writeFileSync(fd, String(process.pid));
+      return () => {
+        fs.closeSync(fd);
+        fs.rmSync(lockFile, { force: true });
+      };
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+      try {
+        const stat = fs.lstatSync(lockFile);
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error("Job log lock is not a regular file.");
+      } catch (statError) {
+        if (statError?.code === "ENOENT") continue;
+        throw statError;
+      }
+      let ownerPid = 0;
+      try { ownerPid = Number(fs.readFileSync(lockFile, "utf8")); } catch {}
+      let alive = false;
+      if (Number.isSafeInteger(ownerPid) && ownerPid > 0) {
+        try { process.kill(ownerPid, 0); alive = true; } catch (killError) { alive = killError?.code === "EPERM"; }
+      }
+      if (!alive) {
+        fs.rmSync(lockFile, { force: true });
+        continue;
+      }
+      Atomics.wait(sleeper, 0, 0, 10);
+    }
+  }
+  throw new Error("Timed out waiting to append to the job log.");
+}
+
+function appendBoundedLog(logFile, value) {
+  const resolved = safeLogPath(logFile);
+  const release = acquireLogLock(resolved);
+  try {
+    let before = null;
+    try { before = fs.lstatSync(resolved); } catch (error) { if (error?.code !== "ENOENT") throw error; }
+    if (before && (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1)) {
+      throw new Error("Job log path is not a private regular file.");
+    }
+    const fd = fs.openSync(resolved, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+    try {
+      const opened = fs.fstatSync(fd);
+      if (!opened.isFile() || opened.nlink !== 1 || (before && (opened.dev !== before.dev || opened.ino !== before.ino))) {
+        throw new Error("Opened job log does not match the validated file.");
+      }
+      if (opened.size >= MAX_JOB_LOG_BYTES) return;
+      const input = Buffer.from(value, "utf8");
+      const available = MAX_JOB_LOG_BYTES - opened.size;
+      let output = input;
+      if (input.length > available) {
+        const marker = Buffer.from(LOG_TRUNCATION_MARKER, "utf8");
+        const bodyBytes = Math.max(0, available - marker.length);
+        output = Buffer.concat([input.subarray(0, bodyBytes), marker.subarray(0, available - bodyBytes)]);
+      }
+      let offset = 0;
+      while (offset < output.length) offset += fs.writeSync(fd, output, offset, output.length - offset);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } finally {
+    release();
+  }
+}
+
+function boundedText(value, byteLimit, marker = "\n[output truncated]\n") {
+  const text = String(value ?? "");
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= byteLimit) return { value: text, truncated: false };
+  const markerBytes = Buffer.from(marker, "utf8");
+  const previewBytes = Math.max(0, byteLimit - markerBytes.length);
+  return { value: Buffer.concat([bytes.subarray(0, previewBytes), markerBytes.subarray(0, byteLimit - previewBytes)]).toString("utf8"), truncated: true };
+}
+
+function shrinkJsonStrings(value, maxStringBytes) {
+  if (typeof value === "string") return boundedText(value, maxStringBytes).value;
+  if (Array.isArray(value)) return value.map((item) => shrinkJsonStrings(item, maxStringBytes));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, shrinkJsonStrings(item, maxStringBytes)]));
+  }
+  return value;
+}
+
+function compactPayloadFallback(value, byteLimit) {
+  const truncated = { outputTruncated: true };
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    for (const key of ["jobId", "status", "terminalStatus", "threadId", "turnId"]) {
+      const field = value[key];
+      if (typeof field !== "string" && typeof field !== "number" && typeof field !== "boolean") continue;
+      truncated[key] = field;
+    }
+  }
+  const size = () => Buffer.byteLength(JSON.stringify(truncated));
+  for (const key of ["rawOutput", "summary"]) {
+    const field = value && typeof value === "object" && !Array.isArray(value) ? value[key] : null;
+    if (typeof field !== "string") continue;
+    let preview = boundedText(field, key === "rawOutput" ? 2 * 1024 : 512, "").value;
+    truncated[key] = preview;
+    while (size() > byteLimit && preview.length > 0) {
+      preview = preview.slice(0, Math.floor(preview.length / 2));
+      truncated[key] = preview;
+    }
+    if (size() > byteLimit) delete truncated[key];
+  }
+  if (size() <= byteLimit) return truncated;
+
+  for (const key of ["turnId", "threadId", "terminalStatus", "status", "jobId"]) {
+    if (size() <= byteLimit) break;
+    if (typeof truncated[key] !== "string") continue;
+    let identity = truncated[key];
+    while (size() > byteLimit && identity.length > 0) {
+      identity = identity.slice(0, Math.floor(identity.length / 2));
+      truncated[key] = identity;
+    }
+  }
+  if (size() <= byteLimit) return truncated;
+  return { outputTruncated: true };
+}
+
+function boundedPayload(value, byteLimit) {
+  if (value == null) return { value: null, truncated: false };
+  let encoded;
+  try { encoded = JSON.stringify(value); } catch { return { value: compactPayloadFallback(null, byteLimit), truncated: true }; }
+  if (typeof encoded !== "string") return { value: compactPayloadFallback(null, byteLimit), truncated: true };
+  if (Buffer.byteLength(encoded ?? "null") <= byteLimit) return { value, truncated: false };
+  let maxStringBytes = Math.floor(byteLimit / 2);
+  let bounded = shrinkJsonStrings(JSON.parse(encoded), maxStringBytes);
+  while (Buffer.byteLength(JSON.stringify(bounded)) > byteLimit && maxStringBytes > 64) {
+    maxStringBytes = Math.floor(maxStringBytes / 2);
+    bounded = shrinkJsonStrings(bounded, maxStringBytes);
+  }
+  if (bounded && typeof bounded === "object" && !Array.isArray(bounded)) {
+    bounded.outputTruncated = true;
+    if (Buffer.byteLength(JSON.stringify(bounded)) > byteLimit) bounded = compactPayloadFallback(value, byteLimit);
+  } else {
+    bounded = compactPayloadFallback(value, byteLimit);
+  }
+  if (Buffer.byteLength(JSON.stringify(bounded)) > byteLimit) throw new Error("Truncated job result could not be bounded to its storage limit.");
+  return { value: bounded, truncated: true };
 }
 
 export function createJobLogFile(workspaceRoot, jobId, title) {
   const logFile = resolveJobLogFile(workspaceRoot, jobId);
-  fs.writeFileSync(logFile, "", "utf8");
+  const resolved = safeLogPath(logFile);
+  try {
+    const fd = fs.openSync(resolved, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+    fs.closeSync(fd);
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw error;
+    const stat = fs.lstatSync(resolved);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error("Job log path is not a private regular file.");
+  }
   if (title) {
     appendLogLine(logFile, `Starting ${title}.`);
   }
@@ -67,7 +258,7 @@ export function createJobRecord(base, options = {}) {
   };
 }
 
-export function createJobProgressUpdater(workspaceRoot, jobId) {
+export function createJobProgressUpdater(workspaceRoot, jobId, { ownerContext }) {
   let lastPhase = null;
   let lastThreadId = null;
   let lastTurnId = null;
@@ -99,19 +290,16 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
       return;
     }
 
-    upsertJob(workspaceRoot, patch);
-
-    const jobFile = resolveJobFile(workspaceRoot, jobId);
-    if (!fs.existsSync(jobFile)) {
-      return;
-    }
-
-    const storedJob = readJobFile(jobFile);
-    writeJobFile(workspaceRoot, jobId, {
-      ...storedJob,
-      ...patch
-    });
+    updateJob(workspaceRoot, jobId, patch, ownerContext);
   };
+}
+
+function writeDiagnostic(write) {
+  try {
+    write();
+  } catch (error) {
+    process.stderr.write(`[codex] Job log write failed: ${error.message}\n`);
+  }
 }
 
 export function createProgressReporter({ stderr = false, logFile = null, onEvent = null } = {}) {
@@ -125,80 +313,107 @@ export function createProgressReporter({ stderr = false, logFile = null, onEvent
     if (stderr && stderrMessage) {
       process.stderr.write(`[codex] ${stderrMessage}\n`);
     }
-    appendLogLine(logFile, event.message);
-    appendLogBlock(logFile, event.logTitle, event.logBody);
     onEvent?.(event);
+    writeDiagnostic(() => {
+      appendLogLine(logFile, event.message);
+      appendLogBlock(logFile, event.logTitle, event.logBody);
+    });
   };
-}
-
-function readStoredJobOrNull(workspaceRoot, jobId) {
-  const jobFile = resolveJobFile(workspaceRoot, jobId);
-  if (!fs.existsSync(jobFile)) {
-    return null;
-  }
-  return readJobFile(jobFile);
 }
 
 export async function runTrackedJob(job, runner, options = {}) {
-  const runningRecord = {
-    ...job,
-    status: "running",
-    startedAt: nowIso(),
-    phase: "starting",
-    pid: process.pid,
-    logFile: options.logFile ?? job.logFile ?? null
-  };
-  writeJobFile(job.workspaceRoot, job.id, runningRecord);
-  upsertJob(job.workspaceRoot, runningRecord);
+  const ownerId = options.ownerId ?? randomUUID();
+  const logFile = options.logFile ?? job.logFile ?? null;
+  const existing = getJob(job.workspaceRoot, job.id);
+  if (!existing) {
+    if (job.durable) {
+      throw new Error(`Durable job ${job.id} must be admitted before it can run.`);
+    }
+    upsertJob(job.workspaceRoot, {
+      ...job,
+      status: "queued",
+      phase: "queued",
+      logFile
+    });
+  }
+  const claim = claimJob(job.workspaceRoot, job.id, ownerId);
+  if (!claim.claimed) {
+    return {
+      exitStatus: 0,
+      executionCancelled: true,
+      summary: job.summary,
+      payload: { jobId: job.id, status: claim.job?.status ?? "cancelled" },
+      rendered: ""
+    };
+  }
+  const ownerContext = { ownerId, ownerGeneration: claim.ownerGeneration };
+  const heartbeat = setInterval(() => {
+    try {
+      heartbeatJob(job.workspaceRoot, job.id, ownerContext);
+    } catch (error) {
+      writeDiagnostic(() => appendLogLine(logFile, `Worker heartbeat persistence failed: ${error.message}`));
+    }
+  }, 5_000);
+  heartbeat.unref();
 
   try {
-    const execution = await runner();
-    const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
+    let execution;
+    try {
+      const ownerMetadata = updateJob(job.workspaceRoot, job.id, {
+        startedAt: claim.job?.startedAt ?? nowIso(),
+        phase: "starting",
+        pid: process.pid,
+        logFile
+      }, ownerContext);
+      if (!ownerMetadata.updated) {
+        throw new Error(`Job ${job.id} startup metadata was rejected because worker ownership changed.`);
+      }
+      execution = await runner(ownerContext);
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      const completedAt = nowIso();
+      const outcomeUnknown = Boolean(error?.executionOutcomeUnknown);
+      const cancelled = Boolean(error?.executionCancelled);
+      const status = outcomeUnknown ? "unknown" : cancelled ? "cancelled" : "failed";
+      updateJob(job.workspaceRoot, job.id, {
+        status,
+        phase: status,
+        errorMessage,
+        pid: null,
+        completedAt,
+        ownerOutcome: outcomeUnknown ? "unknown" : "terminal",
+        logFile
+      }, { ...ownerContext, authoritativeTerminal: !outcomeUnknown });
+      throw error;
+    }
+
+    const boundedResult = boundedPayload(execution.payload, MAX_JOB_RESULT_BYTES);
+    const boundedRendered = boundedText(execution.rendered, MAX_JOB_RENDERED_BYTES);
+    const completionStatus =
+      execution.terminalStatus === "interrupted" || execution.executionCancelled
+        ? "cancelled"
+        : execution.terminalStatus ?? (execution.exitStatus === 0 ? "completed" : execution.executionOutcomeUnknown ? "unknown" : "failed");
     const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...runningRecord,
+    const result = updateJob(job.workspaceRoot, job.id, {
       status: completionStatus,
-      threadId: execution.threadId ?? null,
-      turnId: execution.turnId ?? null,
+      ...(execution.threadId && { threadId: execution.threadId }),
+      ...(execution.turnId && { turnId: execution.turnId }),
       pid: null,
-      phase: completionStatus === "completed" ? "done" : "failed",
+      phase: completionStatus === "completed" ? "done" : completionStatus,
       completedAt,
-      result: execution.payload,
-      rendered: execution.rendered
-    });
-    upsertJob(job.workspaceRoot, {
-      id: job.id,
-      status: completionStatus,
-      threadId: execution.threadId ?? null,
-      turnId: execution.turnId ?? null,
+      result: boundedResult.value,
+      resultTruncated: boundedResult.truncated,
+      rendered: boundedRendered.value,
+      renderedTruncated: boundedRendered.truncated,
       summary: execution.summary,
-      phase: completionStatus === "completed" ? "done" : "failed",
-      pid: null,
-      completedAt
-    });
-    appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
+      ownerOutcome: completionStatus === "unknown" ? "unknown" : "terminal",
+    }, { ...ownerContext, authoritativeTerminal: completionStatus !== "unknown" });
+    if (!result.updated) {
+      throw new Error(`Job ${job.id} completion was rejected because worker ownership changed.`);
+    }
+    writeDiagnostic(() => appendLogBlock(logFile, "Final output", boundedRendered.value));
     return execution;
-  } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
-    const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...existing,
-      status: "failed",
-      phase: "failed",
-      errorMessage,
-      pid: null,
-      completedAt,
-      logFile: options.logFile ?? job.logFile ?? existing.logFile ?? null
-    });
-    upsertJob(job.workspaceRoot, {
-      id: job.id,
-      status: "failed",
-      phase: "failed",
-      pid: null,
-      errorMessage,
-      completedAt
-    });
-    throw error;
+  } finally {
+    clearInterval(heartbeat);
   }
 }

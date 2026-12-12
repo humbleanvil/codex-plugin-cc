@@ -1,7 +1,7 @@
 import fs from "node:fs";
 
 import { getSessionRuntimeStatus } from "./codex.mjs";
-import { getConfig, listJobs, readJobFile, resolveJobFile } from "./state.mjs";
+import { getConfig, getJob, listJobs } from "./state.mjs";
 import { SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
@@ -13,7 +13,7 @@ export function sortJobsNewestFirst(jobs) {
 }
 
 function getCurrentSessionId(options = {}) {
-  return options.env?.[SESSION_ID_ENV] ?? process.env[SESSION_ID_ENV] ?? null;
+  return options.env?.[SESSION_ID_ENV] ?? process.env.CLAUDE_CODE_SESSION_ID ?? process.env[SESSION_ID_ENV] ?? null;
 }
 
 function filterJobsForCurrentSession(jobs, options = {}) {
@@ -59,20 +59,30 @@ function isProgressBlockTitle(line) {
 }
 
 export function readJobProgressPreview(logFile, maxLines = DEFAULT_MAX_PROGRESS_LINES) {
-  if (!logFile || !fs.existsSync(logFile)) {
+  if (!logFile || !maxLines) return [];
+
+  let fd;
+  try {
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+    fd = fs.openSync(logFile, flags);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return [];
+    const size = Math.min(stat.size, 32 * 1024);
+    const buffer = Buffer.alloc(size);
+    const count = fs.readSync(fd, buffer, 0, size, stat.size - size);
+    const lines = buffer.toString("utf8", 0, count).split(/\r?\n/);
+    if (stat.size > size) lines.shift();
+    return lines
+      .map((line) => line.trimEnd())
+      .filter((line) => line.startsWith("["))
+      .map(stripLogPrefix)
+      .filter((line) => line && !isProgressBlockTitle(line))
+      .slice(-maxLines);
+  } catch {
     return [];
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
-
-  const lines = fs
-    .readFileSync(logFile, "utf8")
-    .split(/\r?\n/)
-    .map((line) => line.trimEnd())
-    .filter(Boolean)
-    .filter((line) => line.startsWith("["))
-    .map(stripLogPrefix)
-    .filter((line) => line && !isProgressBlockTitle(line));
-
-  return lines.slice(-maxLines);
 }
 
 function formatElapsedDuration(startValue, endValue = null) {
@@ -160,8 +170,9 @@ function inferLegacyJobPhase(job, progressPreview = []) {
 
 export function enrichJob(job, options = {}) {
   const maxProgressLines = options.maxProgressLines ?? DEFAULT_MAX_PROGRESS_LINES;
+  const { request, result, rendered, ownerId, ...statusFields } = job;
   const enriched = {
-    ...job,
+    ...statusFields,
     kindLabel: getJobTypeLabel(job),
     progressPreview:
       job.status === "queued" || job.status === "running" || job.status === "failed"
@@ -181,11 +192,7 @@ export function enrichJob(job, options = {}) {
 }
 
 export function readStoredJob(workspaceRoot, jobId) {
-  const jobFile = resolveJobFile(workspaceRoot, jobId);
-  if (!fs.existsSync(jobFile)) {
-    return null;
-  }
-  return readJobFile(jobFile);
+  return getJob(workspaceRoot, jobId);
 }
 
 function matchJobReference(jobs, reference, predicate = () => true) {
@@ -221,11 +228,13 @@ export function buildStatusSnapshot(cwd, options = {}) {
     .filter((job) => job.status === "queued" || job.status === "running")
     .map((job) => enrichJob(job, { maxProgressLines }));
 
-  const latestFinishedRaw = jobs.find((job) => job.status !== "queued" && job.status !== "running") ?? null;
+  const unknown = jobs.filter((job) => job.status === "unknown").map((job) => enrichJob(job, { maxProgressLines }));
+  const finished = (job) => !["queued", "running", "unknown"].includes(job.status);
+  const latestFinishedRaw = jobs.find(finished) ?? null;
   const latestFinished = latestFinishedRaw ? enrichJob(latestFinishedRaw, { maxProgressLines }) : null;
 
   const recent = (options.all ? jobs : jobs.slice(0, maxJobs))
-    .filter((job) => job.status !== "queued" && job.status !== "running" && job.id !== latestFinished?.id)
+    .filter((job) => finished(job) && job.id !== latestFinished?.id)
     .map((job) => enrichJob(job, { maxProgressLines }));
 
   return {
@@ -233,6 +242,7 @@ export function buildStatusSnapshot(cwd, options = {}) {
     config,
     sessionRuntime: getSessionRuntimeStatus(options.env, workspaceRoot),
     running,
+    unknown,
     latestFinished,
     recent,
     needsReview: Boolean(config.stopReviewGate)
@@ -256,26 +266,14 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 export function resolveResultJob(cwd, reference) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const jobs = sortJobsNewestFirst(reference ? listJobs(workspaceRoot) : filterJobsForCurrentSession(listJobs(workspaceRoot)));
-  const selected = matchJobReference(
-    jobs,
-    reference,
-    (job) => job.status === "completed" || job.status === "failed" || job.status === "cancelled"
-  );
-
-  if (selected) {
-    return { workspaceRoot, job: selected };
+  const terminal = (job) => ["completed", "failed", "cancelled", "interrupted", "abandoned", "not-dispatched"].includes(job.status);
+  const job = reference ? matchJobReference(jobs, reference) : jobs.find(terminal);
+  if (job && terminal(job)) return { workspaceRoot, job };
+  if (job?.status === "unknown") {
+    throw new Error(`Job ${job.id} has an unknown outcome. Use bridge reconcile or the local reconcile-job command.`);
   }
-
-  const active = matchJobReference(jobs, reference, (job) => job.status === "queued" || job.status === "running");
-  if (active) {
-    throw new Error(`Job ${active.id} is still ${active.status}. Check /codex:status and try again once it finishes.`);
-  }
-
-  if (reference) {
-    throw new Error(`No finished job found for "${reference}". Run /codex:status to inspect active jobs.`);
-  }
-
-  throw new Error("No finished Codex jobs found for this repository yet.");
+  if (job) throw new Error(`Job ${job.id} is still ${job.status}. Check /codex:status and try again once it finishes.`);
+  throw new Error("No finished Codex jobs found for this worktree yet.");
 }
 
 export function resolveCancelableJob(cwd, reference, options = {}) {

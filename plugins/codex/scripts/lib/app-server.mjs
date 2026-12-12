@@ -1,5 +1,5 @@
 /**
- * @typedef {Error & { data?: unknown, rpcCode?: number }} ProtocolError
+ * @typedef {Error & { data?: unknown, rpcCode?: number, requestNotSent?: boolean }} ProtocolError
  * @typedef {import("./app-server-protocol").AppServerMethod} AppServerMethod
  * @typedef {import("./app-server-protocol").AppServerNotification} AppServerNotification
  * @typedef {import("./app-server-protocol").AppServerNotificationHandler} AppServerNotificationHandler
@@ -54,6 +54,16 @@ function createProtocolError(message, data) {
   return error;
 }
 
+function withTimeout(promise, timeoutMs, message) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
 class AppServerClientBase {
   constructor(cwd, options = {}) {
     this.cwd = cwd;
@@ -67,6 +77,8 @@ class AppServerClientBase {
     this.notificationHandler = null;
     this.lineBuffer = "";
     this.transport = "unknown";
+    /** @type {string | null} */
+    this.brokerEpoch = null;
 
     this.exitPromise = new Promise((resolve) => {
       this.resolveExit = resolve;
@@ -85,7 +97,9 @@ class AppServerClientBase {
    */
   request(method, params) {
     if (this.closed) {
-      throw new Error("codex app-server client is closed.");
+      const error = /** @type {ProtocolError} */ (new Error("codex app-server client is closed."));
+      error.requestNotSent = true;
+      throw error;
     }
 
     const id = this.nextId;
@@ -93,7 +107,12 @@ class AppServerClientBase {
 
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, method });
-      this.sendMessage({ id, method, params });
+      try {
+        this.sendMessage({ id, method, params });
+      } catch (error) {
+        this.pending.delete(id);
+        reject(error);
+      }
     });
   }
 
@@ -222,10 +241,15 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.handleLine(line);
     });
 
-    await this.request("initialize", {
-      clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
-      capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
-    });
+    try {
+      await withTimeout(this.request("initialize", {
+        clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
+        capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
+      }), this.options.initializeTimeoutMs ?? 10_000, "Timed out waiting for Codex app-server initialization.");
+    } catch (error) {
+      await this.close().catch(() => {});
+      throw error;
+    }
     this.notify("initialized", {});
   }
 
@@ -269,7 +293,14 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     const line = `${JSON.stringify(message)}\n`;
     const stdin = this.proc?.stdin;
     if (!stdin) {
-      throw new Error("codex app-server stdin is not available.");
+      const error = /** @type {ProtocolError} */ (new Error("codex app-server stdin is not available."));
+      error.requestNotSent = true;
+      throw error;
+    }
+    if (stdin.destroyed || stdin.writableEnded) {
+      const error = /** @type {ProtocolError} */ (new Error("codex app-server stdin is closed."));
+      error.requestNotSent = true;
+      throw error;
     }
     stdin.write(line);
   }
@@ -283,30 +314,52 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
   }
 
   async initialize() {
-    await new Promise((resolve, reject) => {
-      const target = parseBrokerEndpoint(this.endpoint);
-      this.socket = net.createConnection({ path: target.path });
-      this.socket.setEncoding("utf8");
-      this.socket.on("connect", resolve);
-      this.socket.on("data", (chunk) => {
-        this.handleChunk(chunk);
+    let handshakeTimer;
+    const handshake = (async () => {
+      await new Promise((resolve, reject) => {
+        const target = parseBrokerEndpoint(this.endpoint);
+        this.socket = net.createConnection({ path: target.path });
+        this.socket.setEncoding("utf8");
+        this.socket.on("connect", resolve);
+        this.socket.on("data", (chunk) => {
+          this.handleChunk(chunk);
+        });
+        this.socket.on("error", (error) => {
+          if (!this.exitResolved) {
+            reject(error);
+          }
+          this.handleExit(error);
+        });
+        this.socket.on("close", () => {
+          this.handleExit(this.exitError);
+        });
       });
-      this.socket.on("error", (error) => {
-        if (!this.exitResolved) {
-          reject(error);
-        }
-        this.handleExit(error);
+
+      const initialized = await this.request("initialize", {
+        clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
+        capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
       });
-      this.socket.on("close", () => {
-        this.handleExit(this.exitError);
-      });
+      const brokerEpoch = /** @type {{ brokerEpoch?: string }} */ (initialized).brokerEpoch;
+      if (this.options.expectedBrokerEpoch && brokerEpoch !== this.options.expectedBrokerEpoch) {
+        throw new Error("Codex app-server broker epoch changed during connection.");
+      }
+      this.brokerEpoch = brokerEpoch ?? null;
+      this.notify("initialized", {});
+    })();
+    const timeout = new Promise((_, reject) => {
+      handshakeTimer = setTimeout(() => reject(new Error("Timed out waiting for Codex broker initialization.")), this.options.initializeTimeoutMs ?? 2500);
     });
 
-    await this.request("initialize", {
-      clientInfo: this.options.clientInfo ?? DEFAULT_CLIENT_INFO,
-      capabilities: this.options.capabilities ?? DEFAULT_CAPABILITIES
-    });
-    this.notify("initialized", {});
+    try {
+      await Promise.race([handshake, timeout]);
+    } catch (error) {
+      this.closed = true;
+      this.handleExit(error);
+      this.socket?.destroy();
+      throw error;
+    } finally {
+      clearTimeout(handshakeTimer);
+    }
   }
 
   async close() {
@@ -326,7 +379,14 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
     const line = `${JSON.stringify(message)}\n`;
     const socket = this.socket;
     if (!socket) {
-      throw new Error("codex app-server broker connection is not connected.");
+      const error = /** @type {ProtocolError} */ (new Error("codex app-server broker connection is not connected."));
+      error.requestNotSent = true;
+      throw error;
+    }
+    if (socket.destroyed || socket.writableEnded) {
+      const error = /** @type {ProtocolError} */ (new Error("codex app-server broker connection is closed."));
+      error.requestNotSent = true;
+      throw error;
     }
     socket.write(line);
   }
@@ -335,18 +395,44 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
 export class CodexAppServerClient {
   static async connect(cwd, options = {}) {
     let brokerEndpoint = null;
+    let brokerSession = null;
     if (!options.disableBroker) {
-      brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
-      if (!brokerEndpoint && options.reuseExistingBroker) {
-        brokerEndpoint = loadBrokerSession(cwd)?.endpoint ?? null;
+      if (options.workspaceBoundBroker) {
+        brokerSession = loadBrokerSession(cwd);
+        brokerEndpoint = brokerSession?.endpoint ?? null;
+        if (!brokerSession && options.requireExistingBroker) {
+          throw new Error("The exact worktree Codex broker is unavailable.");
+        }
+      } else {
+        brokerEndpoint = options.brokerEndpoint ?? options.env?.[BROKER_ENDPOINT_ENV] ?? process.env[BROKER_ENDPOINT_ENV] ?? null;
+      }
+      if (!brokerEndpoint && options.reuseExistingBroker && !options.workspaceBoundBroker) {
+        brokerSession = loadBrokerSession(cwd);
+        brokerEndpoint = brokerSession?.endpoint ?? null;
       }
       if (!brokerEndpoint && !options.reuseExistingBroker) {
-        const brokerSession = await ensureBrokerSession(cwd, { env: options.env });
+        brokerSession = await ensureBrokerSession(cwd, { env: options.env });
         brokerEndpoint = brokerSession?.endpoint ?? null;
+        if (!brokerSession) {
+          throw new Error("Could not establish the worktree's shared Codex broker; refusing an uncoordinated app-server connection.");
+        }
+      }
+      if (!brokerEndpoint && options.workspaceBoundBroker && options.requireExistingBroker) {
+        throw new Error("The exact worktree Codex broker is unavailable.");
+      }
+      if (brokerEndpoint && !brokerSession) {
+        const candidate = loadBrokerSession(cwd);
+        if (candidate?.endpoint === brokerEndpoint) {
+          brokerSession = candidate;
+        }
       }
     }
     const client = brokerEndpoint
-      ? new BrokerCodexAppServerClient(cwd, { ...options, brokerEndpoint })
+      ? new BrokerCodexAppServerClient(cwd, {
+          ...options,
+          brokerEndpoint,
+          expectedBrokerEpoch: options.expectedBrokerEpoch ?? brokerSession?.epoch
+        })
       : new SpawnedCodexAppServerClient(cwd, options);
     await client.initialize();
     return client;

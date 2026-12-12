@@ -10,11 +10,11 @@ const DEFAULT_INLINE_DIFF_MAX_BYTES = 256 * 1024;
 
 // Git is directly executable on Windows. Repository-derived arguments must never pass through a shell.
 function git(cwd, args, options = {}) {
-  return runCommand("git", args, { cwd, ...options, shell: false });
+  return runCommand("git", ["-c", "core.fsmonitor=false", ...args], { cwd, ...options, shell: false });
 }
 
 function gitChecked(cwd, args, options = {}) {
-  return runCommandChecked("git", args, { cwd, ...options, shell: false });
+  return runCommandChecked("git", ["-c", "core.fsmonitor=false", ...args], { cwd, ...options, shell: false });
 }
 
 function listUniqueFiles(...groups) {
@@ -120,8 +120,8 @@ export function getCurrentBranch(cwd) {
 }
 
 export function getWorkingTreeState(cwd) {
-  const staged = gitChecked(cwd, ["diff", "--cached", "--name-only"]).stdout.trim().split("\n").filter(Boolean);
-  const unstaged = gitChecked(cwd, ["diff", "--name-only"]).stdout.trim().split("\n").filter(Boolean);
+  const staged = gitChecked(cwd, ["diff", "--cached", "--name-only", "--no-ext-diff", "--no-textconv"]).stdout.trim().split("\n").filter(Boolean);
+  const unstaged = gitChecked(cwd, ["diff", "--name-only", "--no-ext-diff", "--no-textconv"]).stdout.trim().split("\n").filter(Boolean);
   const untracked = gitChecked(cwd, ["ls-files", "--others", "--exclude-standard"]).stdout.trim().split("\n").filter(Boolean);
 
   return {
@@ -194,29 +194,99 @@ function formatSection(title, body) {
   return [`## ${title}`, "", body.trim() ? body.trim() : "(none)", ""].join("\n");
 }
 
+function isWithinDirectory(directory, candidate) {
+  const relative = path.relative(directory, candidate);
+  return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+function skipUntrackedFile(relativePath, reason) {
+  return `### ${relativePath}\n(skipped: ${reason})`;
+}
+
 function formatUntrackedFile(cwd, relativePath) {
-  const absolutePath = path.join(cwd, relativePath);
+  const repoRoot = fs.realpathSync(cwd);
+  const absolutePath = path.resolve(repoRoot, relativePath);
+  if (!isWithinDirectory(repoRoot, absolutePath)) {
+    return skipUntrackedFile(relativePath, "path escapes repository");
+  }
+
+  let canonicalPath;
   let stat;
   try {
-    stat = fs.statSync(absolutePath);
+    canonicalPath = fs.realpathSync(absolutePath);
+    stat = fs.lstatSync(absolutePath);
   } catch {
-    return `### ${relativePath}\n(skipped: broken symlink or unreadable file)`;
+    return skipUntrackedFile(relativePath, "broken symlink or unreadable file");
   }
-  if (stat.isDirectory()) {
-    return `### ${relativePath}\n(skipped: directory)`;
+  if (!isWithinDirectory(repoRoot, canonicalPath)) {
+    return skipUntrackedFile(relativePath, "path escapes repository");
+  }
+
+  // Refuse symlinked path components, including links that resolve back into the
+  // repository. The final open also uses O_NOFOLLOW to close the last-component
+  // swap window between this check and opening the file.
+  let componentPath = repoRoot;
+  for (const component of path.relative(repoRoot, absolutePath).split(path.sep).filter(Boolean)) {
+    componentPath = path.join(componentPath, component);
+    try {
+      if (fs.lstatSync(componentPath).isSymbolicLink()) {
+        return skipUntrackedFile(relativePath, "symbolic link");
+      }
+    } catch {
+      return skipUntrackedFile(relativePath, "broken symlink or unreadable file");
+    }
+  }
+  if (!stat.isFile()) {
+    return skipUntrackedFile(relativePath, stat.isDirectory() ? "directory" : "not a regular file");
+  }
+  if (stat.nlink > 1) {
+    return skipUntrackedFile(relativePath, "file has multiple links");
   }
   if (stat.size > MAX_UNTRACKED_BYTES) {
-    return `### ${relativePath}\n(skipped: ${stat.size} bytes exceeds ${MAX_UNTRACKED_BYTES} byte limit)`;
+    return skipUntrackedFile(relativePath, `${stat.size} bytes exceeds ${MAX_UNTRACKED_BYTES} byte limit`);
+  }
+
+  const noFollow = fs.constants.O_NOFOLLOW;
+  if (typeof noFollow !== "number") {
+    return skipUntrackedFile(relativePath, "safe no-follow reads are unavailable");
+  }
+
+  let fd;
+  try {
+    fd = fs.openSync(absolutePath, fs.constants.O_RDONLY | noFollow | (fs.constants.O_NONBLOCK ?? 0));
+  } catch {
+    return skipUntrackedFile(relativePath, "symbolic link or unreadable file");
   }
 
   let buffer;
   try {
-    buffer = fs.readFileSync(absolutePath);
+    const openedStat = fs.fstatSync(fd);
+    if (!openedStat.isFile() || openedStat.dev !== stat.dev || openedStat.ino !== stat.ino) {
+      return skipUntrackedFile(relativePath, "file changed while opening");
+    }
+    if (openedStat.nlink > 1) {
+      return skipUntrackedFile(relativePath, "file has multiple links");
+    }
+    const boundedBuffer = Buffer.alloc(MAX_UNTRACKED_BYTES + 1);
+    const bytesRead = fs.readSync(fd, boundedBuffer, 0, boundedBuffer.length, 0);
+    const finalStat = fs.fstatSync(fd);
+    if (finalStat.dev !== openedStat.dev || finalStat.ino !== openedStat.ino) {
+      return skipUntrackedFile(relativePath, "file changed while reading");
+    }
+    if (finalStat.nlink > 1) {
+      return skipUntrackedFile(relativePath, "file has multiple links");
+    }
+    if (bytesRead > MAX_UNTRACKED_BYTES || finalStat.size > MAX_UNTRACKED_BYTES) {
+      return skipUntrackedFile(relativePath, `file exceeds ${MAX_UNTRACKED_BYTES} byte limit`);
+    }
+    buffer = boundedBuffer.subarray(0, bytesRead);
   } catch {
-    return `### ${relativePath}\n(skipped: broken symlink or unreadable file)`;
+    return skipUntrackedFile(relativePath, "unreadable file");
+  } finally {
+    fs.closeSync(fd);
   }
   if (!isProbablyText(buffer)) {
-    return `### ${relativePath}\n(skipped: binary file)`;
+    return skipUntrackedFile(relativePath, "binary file");
   }
 
   return [`### ${relativePath}`, "```", buffer.toString("utf8").trimEnd(), "```"].join("\n");
@@ -229,8 +299,8 @@ function collectWorkingTreeContext(cwd, state, options = {}) {
 
   let parts;
   if (includeDiff) {
-    const stagedDiff = gitChecked(cwd, ["diff", "--cached", "--binary", "--no-ext-diff", "--submodule=diff"]).stdout;
-    const unstagedDiff = gitChecked(cwd, ["diff", "--binary", "--no-ext-diff", "--submodule=diff"]).stdout;
+    const stagedDiff = gitChecked(cwd, ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=diff"]).stdout;
+    const unstagedDiff = gitChecked(cwd, ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=diff"]).stdout;
     const untrackedBody = state.untracked.map((file) => formatUntrackedFile(cwd, file)).join("\n\n");
     parts = [
       formatSection("Git Status", status),
@@ -239,8 +309,8 @@ function collectWorkingTreeContext(cwd, state, options = {}) {
       formatSection("Untracked Files", untrackedBody)
     ];
   } else {
-    const stagedStat = gitChecked(cwd, ["diff", "--shortstat", "--cached"]).stdout.trim();
-    const unstagedStat = gitChecked(cwd, ["diff", "--shortstat"]).stdout.trim();
+    const stagedStat = gitChecked(cwd, ["diff", "--shortstat", "--cached", "--no-ext-diff", "--no-textconv"]).stdout.trim();
+    const unstagedStat = gitChecked(cwd, ["diff", "--shortstat", "--no-ext-diff", "--no-textconv"]).stdout.trim();
     const untrackedBody = state.untracked.map((file) => formatUntrackedFile(cwd, file)).join("\n\n");
     parts = [
       formatSection("Git Status", status),
@@ -263,9 +333,9 @@ function collectBranchContext(cwd, baseRef, options = {}) {
   const includeDiff = options.includeDiff !== false;
   const comparison = options.comparison ?? buildBranchComparison(cwd, baseRef);
   const currentBranch = getCurrentBranch(cwd);
-  const changedFiles = gitChecked(cwd, ["diff", "--name-only", comparison.commitRange]).stdout.trim().split("\n").filter(Boolean);
+  const changedFiles = gitChecked(cwd, ["diff", "--name-only", "--no-ext-diff", "--no-textconv", comparison.commitRange]).stdout.trim().split("\n").filter(Boolean);
   const logOutput = gitChecked(cwd, ["log", "--oneline", "--decorate", comparison.commitRange]).stdout.trim();
-  const diffStat = gitChecked(cwd, ["diff", "--stat", comparison.commitRange]).stdout.trim();
+  const diffStat = gitChecked(cwd, ["diff", "--stat", "--no-ext-diff", "--no-textconv", comparison.commitRange]).stdout.trim();
 
   return {
     mode: "branch",
@@ -276,7 +346,7 @@ function collectBranchContext(cwd, baseRef, options = {}) {
           formatSection("Diff Stat", diffStat),
           formatSection(
             "Branch Diff",
-            gitChecked(cwd, ["diff", "--binary", "--no-ext-diff", "--submodule=diff", comparison.commitRange]).stdout
+            gitChecked(cwd, ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=diff", comparison.commitRange]).stdout
           )
         ].join("\n")
       : [
@@ -311,8 +381,8 @@ export function collectReviewContext(cwd, target, options = {}) {
     diffBytes = measureCombinedGitOutputBytes(
       repoRoot,
       [
-        ["diff", "--cached", "--binary", "--no-ext-diff", "--submodule=diff"],
-        ["diff", "--binary", "--no-ext-diff", "--submodule=diff"]
+        ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=diff"],
+        ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=diff"]
       ],
       maxInlineDiffBytes
     );
@@ -323,10 +393,10 @@ export function collectReviewContext(cwd, target, options = {}) {
     details = collectWorkingTreeContext(repoRoot, state, { includeDiff });
   } else {
     const comparison = buildBranchComparison(repoRoot, target.baseRef);
-    const fileCount = gitChecked(repoRoot, ["diff", "--name-only", comparison.commitRange]).stdout.trim().split("\n").filter(Boolean).length;
+    const fileCount = gitChecked(repoRoot, ["diff", "--name-only", "--no-ext-diff", "--no-textconv", comparison.commitRange]).stdout.trim().split("\n").filter(Boolean).length;
     diffBytes = measureGitOutputBytes(
       repoRoot,
-      ["diff", "--binary", "--no-ext-diff", "--submodule=diff", comparison.commitRange],
+      ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=diff", comparison.commitRange],
       maxInlineDiffBytes
     );
     includeDiff = options.includeDiff ?? (fileCount <= maxInlineFiles && diffBytes <= maxInlineDiffBytes);

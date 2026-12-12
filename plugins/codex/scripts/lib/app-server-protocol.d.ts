@@ -15,6 +15,8 @@ import type {
   ThreadItem,
   ThreadListParams,
   ThreadListResponse,
+  ThreadReadParams,
+  ThreadReadResponse,
   ThreadResumeParams as RawThreadResumeParams,
   ThreadResumeResponse,
   ThreadSetNameParams,
@@ -24,6 +26,8 @@ import type {
   Turn,
   TurnInterruptParams,
   TurnInterruptResponse,
+  TurnSteerParams,
+  TurnSteerResponse,
   TurnStartParams,
   TurnStartResponse,
   UserInput
@@ -54,6 +58,9 @@ export interface CodexAppServerClientOptions {
   brokerEndpoint?: string;
   disableBroker?: boolean;
   reuseExistingBroker?: boolean;
+  workspaceBoundBroker?: boolean;
+  requireExistingBroker?: boolean;
+  initializeTimeoutMs?: number;
 }
 
 export interface AppServerMethodMap {
@@ -63,9 +70,11 @@ export interface AppServerMethodMap {
   "thread/resume": { params: ThreadResumeParams; result: ThreadResumeResponse };
   "thread/name/set": { params: ThreadSetNameParams; result: ThreadSetNameResponse };
   "thread/list": { params: ThreadListParams; result: ThreadListResponse };
+  "thread/read": { params: ThreadReadParams; result: ThreadReadResponse };
   "review/start": { params: ReviewStartParams; result: ReviewStartResponse };
   "turn/start": { params: TurnStartParams; result: TurnStartResponse };
   "turn/interrupt": { params: TurnInterruptParams; result: TurnInterruptResponse };
+  "turn/steer": { params: TurnSteerParams; result: TurnSteerResponse };
 }
 
 export type AppServerMethod = keyof AppServerMethodMap;
