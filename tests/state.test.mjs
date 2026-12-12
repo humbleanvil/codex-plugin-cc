@@ -152,6 +152,11 @@ function childApiScript(body) {
   return `import * as store from ${JSON.stringify(pathToFileURL(modulePath).href)};\n${body}`;
 }
 
+function crashAfterLegacyIndexCleanup(workspace, indexFile) {
+  const source = `import fs from "node:fs"; import path from "node:path"; const original=fs.rmSync; fs.rmSync=function(target,...args){const result=original(target,...args);if(path.resolve(target)===path.resolve(process.argv[2]))process.exit(73);return result}; const store=await import(${JSON.stringify(pathToFileURL(modulePath).href)}); store.listJobs(process.argv[1]);`;
+  return runNodeScript(source, [workspace, indexFile]);
+}
+
 test("state path is one private installation SQLite file with worktree-scoped jobs and config", () => {
   const cleanup = usePluginData();
   try {
@@ -325,8 +330,7 @@ test("committed legacy migration resumes verified subset cleanup after process l
     const jobFile = path.join(jobsDir, "crash-cleanup-job.json");
     fs.writeFileSync(indexFile, JSON.stringify({ config: {}, jobs: [{ id: "crash-cleanup-job", status: "completed", result: "retained" }] }));
     fs.writeFileSync(jobFile, JSON.stringify({ id: "crash-cleanup-job", status: "completed", result: "retained" }));
-    const source = `import fs from "node:fs"; import path from "node:path"; const original=fs.rmSync; fs.rmSync=function(target,...args){const result=original(target,...args);if(path.resolve(target)===path.resolve(process.argv[2]))process.exit(73);return result}; const store=await import(${JSON.stringify(pathToFileURL(modulePath).href)}); store.listJobs(process.argv[1]);`;
-    const crashed = await runNodeScript(source, [workspace, indexFile]);
+    const crashed = await crashAfterLegacyIndexCleanup(workspace, indexFile);
     assert.equal(crashed.code, 73, crashed.stderr);
     assert.equal(fs.existsSync(indexFile), false);
     assert.equal(fs.existsSync(jobFile), true);
@@ -354,8 +358,7 @@ test("prior committed migration derives a missing cleanup receipt from its verif
     const jobFile = path.join(jobsDir, "prior-receipt-job.json");
     fs.writeFileSync(indexFile, JSON.stringify({ config: {}, jobs: [{ id: "prior-receipt-job", status: "completed", result: "retained" }] }));
     fs.writeFileSync(jobFile, JSON.stringify({ id: "prior-receipt-job", status: "completed", result: "retained" }));
-    const source = `import fs from "node:fs"; import path from "node:path"; const original=fs.rmSync; fs.rmSync=function(target,...args){const result=original(target,...args);if(path.resolve(target)===path.resolve(process.argv[2]))process.exit(73);return result}; const store=await import(${JSON.stringify(pathToFileURL(modulePath).href)}); store.listJobs(process.argv[1]);`;
-    const crashed = await runNodeScript(source, [workspace, indexFile]);
+    const crashed = await crashAfterLegacyIndexCleanup(workspace, indexFile);
     assert.equal(crashed.code, 73, crashed.stderr);
     const db = new DatabaseSync(resolveStateFile(workspace));
     db.prepare("DELETE FROM legacy_cleanup_receipts WHERE worktree_id=?").run(getWorktreeIdentity(workspace).worktreeId);
@@ -368,6 +371,74 @@ test("prior committed migration derives a missing cleanup receipt from its verif
     const recovered = new DatabaseSync(resolveStateFile(workspace));
     assert.equal(recovered.prepare("SELECT COUNT(*) AS count FROM legacy_cleanup_receipts WHERE worktree_id=?").get(getWorktreeIdentity(workspace).worktreeId).count, 1);
     recovered.close();
+  } finally {
+    cleanup();
+  }
+});
+
+test("interrupted migration refuses changed or added inputs before receipt recovery or cleanup", async () => {
+  const cleanup = usePluginData();
+  try {
+    for (const withReceipt of [true, false]) {
+      for (const mutation of ["changed-survivor", "added-input"]) {
+        const workspace = cleanup.workspace();
+        const stateDir = legacyStateDir(workspace);
+        const jobsDir = path.join(stateDir, "jobs");
+        fs.mkdirSync(jobsDir, { recursive: true });
+        const jobId = `migration-proof-${withReceipt ? "receipt" : "derived"}-${mutation}`;
+        const indexFile = path.join(stateDir, "state.json");
+        const jobFile = path.join(jobsDir, `${jobId}.json`);
+        const originalIndex = Buffer.from(JSON.stringify({ config: {}, jobs: [{ id: jobId, status: "completed", result: "committed value" }] }));
+        const originalJob = Buffer.from(JSON.stringify({ id: jobId, status: "completed", result: "committed value" }));
+        fs.writeFileSync(indexFile, originalIndex);
+        fs.writeFileSync(jobFile, originalJob);
+
+        const crashed = await crashAfterLegacyIndexCleanup(workspace, indexFile);
+        assert.equal(crashed.code, 73, crashed.stderr);
+        const worktreeId = getWorktreeIdentity(workspace).worktreeId;
+        const db = new DatabaseSync(resolveStateFile(workspace));
+        if (!withReceipt) db.prepare("DELETE FROM legacy_cleanup_receipts WHERE worktree_id=?").run(worktreeId);
+        db.close();
+
+        let addedFile = null;
+        let addedBytes = null;
+        let expectedSurvivor;
+        if (mutation === "changed-survivor") {
+          expectedSurvivor = Buffer.from(JSON.stringify({ id: jobId, status: "completed", result: "changed after commit" }));
+          fs.writeFileSync(jobFile, expectedSurvivor);
+        } else {
+          addedFile = path.join(jobsDir, `new-${jobId}.json`);
+          addedBytes = Buffer.from(JSON.stringify({ id: `new-${jobId}`, status: "completed", result: "must not import" }));
+          fs.writeFileSync(addedFile, addedBytes);
+          expectedSurvivor = originalJob;
+          assert.deepEqual(fs.readFileSync(addedFile), addedBytes);
+        }
+        assert.equal(fs.existsSync(indexFile), false);
+        assert.throws(() => listJobs(workspace), /changed|gained|added/i);
+        assert.deepEqual(fs.readFileSync(jobFile), expectedSurvivor);
+        if (addedFile) assert.deepEqual(fs.readFileSync(addedFile), addedBytes);
+
+        const verify = new DatabaseSync(resolveStateFile(workspace));
+        assert.equal(verify.prepare("SELECT COUNT(*) AS count FROM jobs WHERE worktree_id=?").get(worktreeId).count, 1);
+        const persisted = JSON.parse(verify.prepare("SELECT payload_json FROM jobs WHERE id=? AND worktree_id=?").get(jobId, worktreeId).payload_json);
+        assert.equal(persisted.result, "committed value");
+        assert.equal(verify.prepare("SELECT COUNT(*) AS count FROM jobs WHERE id=?").get(`new-${jobId}`).count, 0);
+        assert.equal(verify.prepare("SELECT COUNT(*) AS count FROM worktree_migrations WHERE worktree_id=?").get(worktreeId).count, 1);
+        assert.equal(verify.prepare("SELECT COUNT(*) AS count FROM legacy_cleanup_receipts WHERE worktree_id=?").get(worktreeId).count, withReceipt ? 1 : 0);
+        verify.close();
+
+        if (mutation === "changed-survivor") fs.writeFileSync(jobFile, originalJob);
+        else fs.rmSync(addedFile);
+        assert.deepEqual(listJobs(workspace).map((job) => job.id), [jobId]);
+        assert.equal(fs.existsSync(jobFile), false);
+        assert.equal(fs.existsSync(indexFile), false);
+        if (addedFile) assert.equal(fs.existsSync(addedFile), false);
+        const finalDb = new DatabaseSync(resolveStateFile(workspace));
+        assert.equal(finalDb.prepare("SELECT COUNT(*) AS count FROM jobs WHERE worktree_id=?").get(worktreeId).count, 1);
+        assert.equal(finalDb.prepare("SELECT COUNT(*) AS count FROM legacy_cleanup_receipts WHERE worktree_id=?").get(worktreeId).count, 1);
+        finalDb.close();
+      }
+    }
   } finally {
     cleanup();
   }
