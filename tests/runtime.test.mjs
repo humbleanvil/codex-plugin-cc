@@ -1091,9 +1091,50 @@ test("native terminal proof reads only the exact persisted turn", { timeout: 20_
   assert.equal(proof?.terminalStatus, "completed");
   assert.equal(proof?.evidence.workspace, fs.realpathSync(repo));
   assert.match(proof?.result.rawOutput ?? "", /Handled the requested task/);
-  assert.deepEqual(Object.keys(proof.result).sort(), ["rawOutput", "resultTruncated", "terminalStatus", "threadId", "turnId"]);
+  assert.deepEqual(Object.keys(proof.result).sort(), ["outputProven", "rawOutput", "resultTruncated", "terminalStatus", "threadId", "turnId"]);
+  assert.equal(proof.result.outputProven, true);
   assert.equal(await readNativeTerminalTurn(repo, { threadId, turnId: "wrong-turn", env }), null);
   assert.equal(await readNativeTerminalTurn(makeTempDir(), { threadId, turnId, env }), null);
+});
+
+test("native terminal status survives an incomplete items view without proving output", { timeout: 20_000 }, async () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "terminal-no-items");
+  initRuntimeRepo(repo);
+  const env = buildEnv(binDir);
+  const client = await CodexAppServerClient.connect(repo, { disableBroker: true, env });
+  const startedThread = await client.request("thread/start", { cwd: fs.realpathSync(repo),
+    approvalPolicy: "never", sandbox: "read-only", ephemeral: false });
+  const threadId = startedThread.thread.id;
+  const startedTurn = await client.request("turn/start", { threadId,
+    input: [{ type: "text", text: "produce terminal status", text_elements: [] }] });
+  await client.close();
+  const proof = await readNativeTerminalTurn(repo, { threadId, turnId: startedTurn.turn.id, env });
+  assert.equal(proof?.terminalStatus, "completed");
+  assert.equal(proof?.result.outputProven, false);
+  assert.equal(proof?.result.rawOutput, "");
+});
+
+test("direct App Server result lines stop at the configured byte bound before JSON parsing", { timeout: 20_000 }, async () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "large-output");
+  initRuntimeRepo(repo);
+  const env = buildEnv(binDir);
+  let client;
+  try {
+    client = await CodexAppServerClient.connect(repo, { disableBroker: true, env, maxLineBytes: 64 });
+  } catch (error) {
+    assert.match(error.message, /byte limit/);
+    return;
+  }
+  try {
+    await assert.rejects(client.request("thread/start", { cwd: fs.realpathSync(repo), approvalPolicy: "never",
+      sandbox: "read-only", ephemeral: false }), /byte limit/);
+  } finally {
+    await client.close();
+  }
 });
 
 test("native review does not infer a terminal result when its app-server stream closes", () => {

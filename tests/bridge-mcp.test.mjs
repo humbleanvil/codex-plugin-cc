@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
+import process from "node:process";
 import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -16,6 +18,7 @@ const nativeModule = new URL("../plugins/codex/scripts/lib/codex.mjs", import.me
 const brokerModule = new URL("../plugins/codex/scripts/lib/broker-lifecycle.mjs", import.meta.url);
 const companion = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 const hook = fileURLToPath(new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url));
+const pluginVersion = JSON.parse(fs.readFileSync(new URL("../plugins/codex/.claude-plugin/plugin.json", import.meta.url), "utf8")).version;
 
 function checkedGit(cwd, ...args) {
   const result = run("git", args, { cwd });
@@ -112,7 +115,7 @@ function fixture(t, behavior, isolatedNative = false) {
     const initialized = await request("initialize", { protocolVersion: "2025-11-25", capabilities: {},
       clientInfo: { name: "test", version: "1" } });
     assert.equal(initialized.result.protocolVersion, "2025-11-25");
-    assert.deepEqual(initialized.result.serverInfo, { name: "codex-bridge", version: "1.2.0" });
+    assert.deepEqual(initialized.result.serverInfo, { name: "codex-bridge", version: pluginVersion });
     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
     return {
       async listTools() {
@@ -141,7 +144,12 @@ function fixture(t, behavior, isolatedNative = false) {
     for (const cwd of [repo, other, unrelated]) if (fs.existsSync(cwd)) shutdown(cwd);
     fs.rmSync(root, { force: true, recursive: true, maxRetries: 3, retryDelay: 100 });
   });
-  return { root, repo, other, unrelated, stateDir, lifecycle, connect, grant, shutdown, env, fakeStateFile: path.join(binDir, "fake-codex-state.json") };
+  const fakeStateFile = path.join(binDir, "fake-codex-state.json");
+  return { root, repo, other, unrelated, stateDir, lifecycle, connect, grant, shutdown, env, fakeStateFile,
+    nativeReadReachedFile: `${fakeStateFile}.native-read-reached`, releaseNativeReadFile: `${fakeStateFile}.release-native-read`,
+    stalledNativeReadPidFile: `${fakeStateFile}.stalled-native-read-pid`,
+    nativeReaderChildReadyFile: `${fakeStateFile}.reader-child-ready`,
+    nativeReaderChildPidsFile: `${fakeStateFile}.reader-child-pids` };
 }
 
 const start = (worktree, overrides = {}) => ({
@@ -163,12 +171,41 @@ test("MCP start schema advertises optional model and effort controls", { timeout
   });
   assert.equal(startTool.inputSchema.required.includes("model"), false);
   assert.equal(startTool.inputSchema.required.includes("effort"), false);
+  const resultPageTool = response.result.tools.find((item) => item.name === "result_page");
+  assert.deepEqual(resultPageTool.inputSchema.properties.limit, { type: "integer", minimum: 1, maximum: 4096 });
 });
 
 async function data(client, name, args) {
   const result = await client.call(name, args);
   assert.equal(result.isError, undefined, JSON.stringify(result));
   return result.structuredContent;
+}
+
+function waitForFile(filePath, timeoutMs = 10_000) {
+  if (fs.existsSync(filePath)) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let timer;
+    const watcher = fs.watch(path.dirname(filePath), (_event, filename) => {
+      if (filename?.toString() !== path.basename(filePath) || !fs.existsSync(filePath)) return;
+      clearTimeout(timer);
+      watcher.close();
+      resolve();
+    });
+    watcher.once("error", (error) => {
+      clearTimeout(timer);
+      watcher.close();
+      reject(error);
+    });
+    timer = setTimeout(() => {
+      watcher.close();
+      reject(new Error(`Timed out waiting for fixture barrier: ${filePath}`));
+    }, timeoutMs);
+    if (fs.existsSync(filePath)) {
+      clearTimeout(timer);
+      watcher.close();
+      resolve();
+    }
+  });
 }
 
 test("structured delegation survives a lost client reply, compaction and exact resume", { timeout: 25_000 }, async (t) => {
@@ -219,6 +256,31 @@ test("structured delegation survives a lost client reply, compaction and exact r
   });
   assert.deepEqual(result.selection.requested, { model: null, effort: null, provenance: "not-specified" });
   assert.equal(result.selection.turnEffective.provenance, "unknown");
+  const firstPage = await data(recovered, "result_page", { jobId: first.jobId, offset: 0, limit: 8 });
+  assert.equal(firstPage.jobId, first.jobId);
+  assert.equal(firstPage.threadId, first.threadId);
+  assert.equal(firstPage.turnId, first.turnId);
+  assert.equal(firstPage.completeness, "complete");
+  assert.equal(firstPage.output, "available");
+  assert.deepEqual(firstPage.nativeEvidence.model, { value: null, provenance: "unknown; supported protocol has no per-turn model field" });
+  assert.deepEqual(firstPage.nativeEvidence.identity, { threadId: first.threadId, turnId: first.turnId });
+  assert.equal(firstPage.nativeEvidence.status.value, "completed");
+  assert.match(firstPage.nativeEvidence.usage.provenance, /not verified turn-only usage/);
+  assert.equal(firstPage.offset, 0);
+  assert.ok(firstPage.nextOffset <= firstPage.total);
+  assert.deepEqual(await data(recovered, "result_page", { jobId: first.jobId, offset: 0, limit: 8 }), firstPage);
+  assert.equal((await recovered.call("result_page", { jobId: first.jobId, offset: firstPage.nextOffset,
+    limit: 8, sourceToken: "0".repeat(64) })).isError, true);
+  let pageOffset = 0;
+  let pagedOutput = "";
+  do {
+    const page = await data(recovered, "result_page", { jobId: first.jobId, offset: pageOffset, limit: 8,
+      ...(pageOffset ? { sourceToken: firstPage.sourceToken } : {}) });
+    pagedOutput += page.text;
+    pageOffset = page.nextOffset;
+    if (page.eof) break;
+  } while (true);
+  assert.equal(pagedOutput, result.modelOutput);
   const log = await data(recovered, "read_log", { jobId: first.jobId, offset: 0 });
   assert.ok(log.nextOffset > 0);
   assert.equal((await data(recovered, "ack", { jobId: first.jobId })).acknowledged, true);
@@ -228,6 +290,382 @@ test("structured delegation survives a lost client reply, compaction and exact r
   assert.equal(second.status, "completed");
   assert.equal(second.threadId, first.threadId);
   assert.notEqual(second.turnId, first.turnId);
+});
+
+test("result pages preserve Unicode code points and exact terminal identity", { timeout: 20_000 }, async (t) => {
+  const { repo, stateDir, connect, lifecycle, grant } = fixture(t, "unicode-output");
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+  assert.equal(done.status, "completed");
+  const pieces = [];
+  let offset = 0;
+  let sourceToken;
+  while (true) {
+    const page = await data(client, "result_page", { jobId: job.jobId, offset, limit: 2,
+      ...(sourceToken ? { sourceToken } : {}) });
+    assert.equal(page.threadId, done.threadId);
+    assert.equal(page.turnId, done.turnId);
+    assert.equal(page.nativeEvidence.status.value, "completed");
+    assert.deepEqual(page.selection.requested, { model: null, effort: null, provenance: "not-specified" });
+    sourceToken ??= page.sourceToken;
+    pieces.push(page.text);
+    assert.equal(Array.from(page.text).length, page.nextOffset - offset);
+    offset = page.nextOffset;
+    if (page.eof) break;
+  }
+  assert.equal(pieces.join(""), "A😀é🧪Z");
+  assert.equal(offset, 5);
+  const db = new DatabaseSync(path.join(stateDir, "state.sqlite"));
+  db.prepare("UPDATE worktree_grants SET revoked_at=? WHERE session_id=? AND worktree_id=?")
+    .run(new Date().toISOString(), "session-a", done.worktreeId);
+  assert.equal((await client.call("result_page", { jobId: job.jobId, offset: 0, limit: 2 })).isError, true);
+  db.close();
+});
+
+test("result pages recover exact native output, pin page source, and reject revoked grants", { timeout: 20_000 }, async (t) => {
+  const { repo, stateDir, connect, lifecycle, grant } = fixture(t);
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+  const db = new DatabaseSync(path.join(stateDir, "state.sqlite"));
+  const row = db.prepare("SELECT payload_json FROM jobs WHERE id=?").get(job.jobId);
+  const payload = JSON.parse(row.payload_json);
+  payload.result.outputCapture = null;
+  payload.resultTruncated = true;
+  db.prepare("UPDATE jobs SET payload_json=? WHERE id=?").run(JSON.stringify(payload), job.jobId);
+  const first = await data(client, "result_page", { jobId: job.jobId, offset: 0, limit: 5 });
+  assert.equal(first.provenance, "exact-native-terminal-turn");
+  assert.equal(first.completeness, "complete");
+  assert.equal(first.nativeStatus, "completed");
+  assert.equal(first.threadId, done.threadId);
+  assert.equal(first.turnId, done.turnId);
+  const next = await data(client, "result_page", { jobId: job.jobId, offset: first.nextOffset,
+    limit: 5, sourceToken: first.sourceToken });
+  assert.equal(next.sourceToken, first.sourceToken);
+  assert.ok(next.text.length > 0);
+  db.prepare("UPDATE worktree_grants SET revoked_at=? WHERE session_id=? AND worktree_id=?")
+    .run(new Date().toISOString(), "session-a", done.worktreeId);
+  assert.equal((await client.call("result_page", { jobId: job.jobId, offset: next.nextOffset,
+    limit: 5, sourceToken: first.sourceToken })).isError, true);
+  db.close();
+});
+
+test("native result recovery rejects a grant generation changed while thread/read is pending", { timeout: 30_000 }, async (t) => {
+  const { repo, stateDir, connect, lifecycle, grant, fakeStateFile, nativeReadReachedFile, releaseNativeReadFile } =
+    fixture(t, "blocked-native-read");
+  lifecycle("SessionStart");
+  const originalGrant = grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+  const db = new DatabaseSync(path.join(stateDir, "state.sqlite"));
+  let dbOpen = true;
+  const row = db.prepare("SELECT payload_json FROM jobs WHERE id=?").get(job.jobId);
+  const payload = JSON.parse(row.payload_json);
+  payload.result.outputCapture = null;
+  payload.resultTruncated = true;
+  db.prepare("UPDATE jobs SET payload_json=? WHERE id=?").run(JSON.stringify(payload), job.jobId);
+
+  let settled = false;
+  const pending = client.call("result_page", { jobId: job.jobId, offset: 0, limit: 32 })
+    .then((response) => { settled = true; return response; });
+  try {
+    await waitForFile(nativeReadReachedFile);
+    assert.ok(fs.readFileSync(nativeReadReachedFile, "utf8"));
+    assert.equal(settled, false, "result_page must still be awaiting the exact native read");
+
+    db.prepare("UPDATE worktree_grants SET revoked_at=? WHERE session_id=? AND worktree_id=?")
+      .run(new Date().toISOString(), "session-a", done.worktreeId);
+    db.close();
+    dbOpen = false;
+    const renewedGrant = grant();
+    assert.equal(renewedGrant.worktreeId, done.worktreeId);
+    assert.equal(renewedGrant.grant.sessionId, "session-a");
+    assert.equal(renewedGrant.grant.generation, originalGrant.grant.generation + 1);
+    fs.writeFileSync(releaseNativeReadFile, "release\n");
+
+    const response = await pending;
+    assert.equal(response.isError, true);
+    assert.equal(response.structuredContent, undefined);
+    assert.doesNotMatch(JSON.stringify(response), /Handled the requested task/);
+  } finally {
+    if (dbOpen) db.close();
+    fs.writeFileSync(releaseNativeReadFile, "release\n");
+    await pending.catch(() => {});
+  }
+});
+
+test("stalled native result recovery is bounded and leaves the task receipt and bridge responsive", { timeout: 20_000 }, async (t) => {
+  const { repo, stateDir, connect, lifecycle, grant, fakeStateFile, stalledNativeReadPidFile } =
+    fixture(t, "stalled-native-read");
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+  assert.equal(done.status, "completed");
+  const beforeResult = await data(client, "result", { jobId: job.jobId });
+
+  const db = new DatabaseSync(path.join(stateDir, "state.sqlite"));
+  let dbOpen = true;
+  t.after(() => { if (dbOpen) db.close(); });
+  const row = db.prepare("SELECT payload_json FROM jobs WHERE id=?").get(job.jobId);
+  const payload = JSON.parse(row.payload_json);
+  payload.resultTruncated = true;
+  db.prepare("UPDATE jobs SET payload_json=? WHERE id=?").run(JSON.stringify(payload), job.jobId);
+  const before = db.prepare("SELECT status,payload_json,acknowledged_at FROM jobs WHERE id=?").get(job.jobId);
+
+  const startedAt = Date.now();
+  let pageSettled = false;
+  const pendingPage = client.call("result_page", { jobId: job.jobId, offset: 0, limit: 32 })
+    .then((response) => { pageSettled = true; return response; });
+  await waitForFile(stalledNativeReadPidFile);
+  const readerPid = Number(fs.readFileSync(stalledNativeReadPidFile, "utf8"));
+  assert.ok(Number.isInteger(readerPid) && readerPid > 0);
+  assert.equal(pageSettled, false, "native thread/read must be stalled while the bridge handles another request");
+
+  const listed = await data(client, "list", {});
+  assert.equal(pageSettled, false, "the bridge must serve list while native thread/read is still pending");
+  assert.ok(listed.jobs.some((entry) => entry.jobId === job.jobId && entry.status === "completed"));
+  const pageResponse = await pendingPage;
+  assert.equal(pageResponse.isError, undefined, JSON.stringify(pageResponse));
+  const page = pageResponse.structuredContent;
+  assert.equal(page.completeness, "partial");
+  assert.equal(page.text, beforeResult.modelOutput.slice(0, 32));
+  assert.ok(Date.now() - startedAt < 9_000, "exact native recovery must return within its request and teardown bounds");
+  assert.throws(() => process.kill(readerPid, 0), (error) => error?.code === "ESRCH",
+    "the exact owned native read process must be reaped");
+
+  const after = db.prepare("SELECT status,payload_json,acknowledged_at FROM jobs WHERE id=?").get(job.jobId);
+  assert.deepEqual(after, before);
+  const afterResult = await data(client, "result", { jobId: job.jobId });
+  assert.equal(afterResult.modelOutput, beforeResult.modelOutput);
+  assert.equal(afterResult.status, beforeResult.status);
+  db.close();
+  dbOpen = false;
+});
+
+test("native recovery kills an owned POSIX descendant after its reader leader exits", {
+  timeout: 20_000,
+  skip: process.platform === "win32" ? "POSIX owned process-group lifecycle" : false
+}, async (t) => {
+  const { repo, stateDir, connect, lifecycle, grant, nativeReaderChildReadyFile, nativeReaderChildPidsFile } =
+    fixture(t, "reader-leader-exits-with-child");
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+  assert.equal(done.status, "completed");
+
+  const db = new DatabaseSync(path.join(stateDir, "state.sqlite"));
+  const row = db.prepare("SELECT payload_json FROM jobs WHERE id=?").get(job.jobId);
+  const payload = JSON.parse(row.payload_json);
+  payload.resultTruncated = true;
+  db.prepare("UPDATE jobs SET payload_json=? WHERE id=?").run(JSON.stringify(payload), job.jobId);
+  db.close();
+
+  let ownedPids = [];
+  const cleanup = () => {
+    if (ownedPids.length === 0 && fs.existsSync(nativeReaderChildPidsFile)) {
+      ownedPids = fs.readFileSync(nativeReaderChildPidsFile, "utf8").trim().split(/\s+/).map(Number);
+    }
+    const [readerPid, descendantPid] = ownedPids;
+    if (Number.isInteger(readerPid) && readerPid > 0) {
+      try { process.kill(-readerPid, "SIGKILL"); } catch {}
+    }
+    if (Number.isInteger(descendantPid) && descendantPid > 0) {
+      try { process.kill(descendantPid, "SIGKILL"); } catch {}
+    }
+  };
+
+  const startedAt = Date.now();
+  const pendingPage = client.call("result_page", { jobId: job.jobId, offset: 0, limit: 32 });
+  try {
+    await waitForFile(nativeReaderChildReadyFile);
+    ownedPids = fs.readFileSync(nativeReaderChildPidsFile, "utf8").trim().split(/\s+/).map(Number);
+    assert.equal(ownedPids.length, 2);
+    for (const pid of ownedPids) assert.doesNotThrow(() => process.kill(pid, 0));
+
+    const response = await pendingPage;
+    assert.equal(response.isError, undefined, JSON.stringify(response));
+    assert.equal(response.structuredContent.completeness, "partial");
+    assert.ok(Date.now() - startedAt < 9_000, "group cleanup must stay within the native read and teardown bounds");
+    for (const pid of ownedPids) {
+      assert.throws(() => process.kill(pid, 0), (error) => error?.code === "ESRCH",
+        `owned reader process ${pid} must be gone after result recovery returns`);
+    }
+  } finally {
+    cleanup();
+    await pendingPage.catch(() => {});
+  }
+});
+
+for (const scenario of [
+  { behavior: "missing-turn-final-with-terminal-answer", expected: "Authoritative terminal answer.", complete: true },
+  { behavior: "exact-final-before-missing-turn-final", expected: "Exact notification answer.", complete: true },
+  { behavior: "wrong-turn-final-without-terminal-answer", expected: "", complete: false }
+]) {
+  test(`only exact terminal identity witnesses output for ${scenario.behavior}`, { timeout: 20_000 }, async (t) => {
+    const { repo, connect, lifecycle, grant } = fixture(t, scenario.behavior);
+    lifecycle("SessionStart");
+    grant();
+    const client = await connect();
+    const job = await data(client, "start", start(repo));
+    const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+    assert.equal(done.status, "completed");
+
+    const result = await data(client, "result", { jobId: job.jobId });
+    const page = await data(client, "result_page", { jobId: job.jobId, offset: 0, limit: 128 });
+    if (scenario.complete) {
+      assert.equal(result.outputCompleteness, "complete");
+      assert.equal(result.modelOutput, scenario.expected);
+      assert.equal(page.provenance, "retained-final-answer");
+      assert.equal(page.completeness, "complete");
+      assert.equal(page.text, scenario.expected);
+    } else {
+      assert.equal(result.outputCompleteness, "unknown");
+      assert.doesNotMatch(result.modelOutput, /Uncorrelated notification text/);
+      assert.equal(page.output, "missing");
+      assert.equal(page.completeness, "unavailable");
+      assert.equal(page.text, scenario.expected);
+    }
+    assert.doesNotMatch(page.text, /Uncorrelated notification text/);
+  });
+}
+
+test("legacy empty output is unknown and a proven retained prefix stays partial", { timeout: 20_000 }, async (t) => {
+  const { repo, stateDir, connect, lifecycle, grant } = fixture(t);
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+  const db = new DatabaseSync(path.join(stateDir, "state.sqlite"));
+  const row = db.prepare("SELECT payload_json FROM jobs WHERE id=?").get(job.jobId);
+  const payload = JSON.parse(row.payload_json);
+  payload.threadId = "missing-thread";
+  payload.turnId = "missing-turn";
+  payload.result = { rawOutput: "", terminalStatus: "completed", outputCapture: null };
+  payload.resultTruncated = false;
+  db.prepare("UPDATE jobs SET payload_json=? WHERE id=?").run(JSON.stringify(payload), job.jobId);
+  const legacy = await data(client, "result_page", { jobId: job.jobId, offset: 0 });
+  assert.equal(legacy.output, "missing");
+  assert.equal(legacy.completeness, "unavailable");
+
+  payload.threadId = done.threadId;
+  payload.turnId = done.turnId;
+  payload.result.outputCapture = { source: "app-server-final-answer-item", threadId: done.threadId,
+    turnId: done.turnId, complete: true };
+  payload.resultTruncated = false;
+  db.prepare("UPDATE jobs SET payload_json=? WHERE id=?").run(JSON.stringify(payload), job.jobId);
+  const empty = await data(client, "result_page", { jobId: job.jobId, offset: 0 });
+  assert.equal(empty.output, "empty");
+  assert.equal(empty.completeness, "complete");
+  assert.equal(empty.text, "");
+
+  payload.threadId = "missing-thread";
+  payload.turnId = "missing-turn";
+  payload.result.rawOutput = "retained prefix";
+  payload.result.outputCapture = { source: "app-server-final-answer-item", threadId: "missing-thread",
+    turnId: "missing-turn", complete: true };
+  payload.resultTruncated = true;
+  db.prepare("UPDATE jobs SET payload_json=? WHERE id=?").run(JSON.stringify(payload), job.jobId);
+  const partial = await data(client, "result_page", { jobId: job.jobId, offset: 0 });
+  assert.equal(partial.output, "available");
+  assert.equal(partial.completeness, "partial");
+  assert.equal(partial.text, "retained prefix");
+  assert.ok(done.threadId);
+  db.close();
+});
+
+test("storage-limited final output keeps a UTF-8-safe witnessed prefix without a marker", { timeout: 30_000 }, async (t) => {
+  const { repo, connect, lifecycle, grant } = fixture(t, "storage-limited-unicode");
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 15_000 });
+  assert.equal(done.status, "completed");
+  const first = await data(client, "result_page", { jobId: job.jobId, offset: 0, limit: 4096 });
+  assert.equal(first.provenance, "retained-final-answer");
+  assert.equal(first.completeness, "partial");
+  assert.equal(first.output, "available");
+  assert.equal(first.total, 98_302);
+  assert.equal(first.text, "a".repeat(4096));
+  assert.doesNotMatch(first.text, /\uFFFD|\[output truncated\]/);
+  const last = await data(client, "result_page", { jobId: job.jobId, offset: first.total - 10,
+    limit: 10, sourceToken: first.sourceToken });
+  assert.equal(last.text, "a".repeat(10));
+  assert.equal(last.eof, true);
+  assert.equal(last.sourceToken, first.sourceToken);
+});
+
+test("shorter partial native recovery does not replace a longer retained answer prefix", { timeout: 30_000 }, async (t) => {
+  const { repo, connect, lifecycle, grant } = fixture(t, "storage-limited-native-shorter");
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 15_000 });
+  assert.equal(done.status, "completed");
+  const first = await data(client, "result_page", { jobId: job.jobId, offset: 0, limit: 4096 });
+  assert.equal(first.provenance, "retained-final-answer");
+  assert.equal(first.completeness, "partial");
+  assert.equal(first.total, 98_302);
+  assert.equal(first.text, "a".repeat(4096));
+  assert.equal(first.nativeEvidence.status.provenance, "exact-native-terminal-turn");
+  const last = await data(client, "result_page", { jobId: job.jobId, offset: first.total - 10,
+    limit: 10, sourceToken: first.sourceToken });
+  assert.equal(last.text, "a".repeat(10));
+  assert.equal(last.eof, true);
+  assert.equal(last.sourceToken, first.sourceToken);
+});
+
+test("status-only exact native recovery preserves the witnessed retained prefix", { timeout: 20_000 }, async (t) => {
+  const { repo, fakeStateFile, stateDir, connect, lifecycle, grant } = fixture(t);
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+  const nativeState = JSON.parse(fs.readFileSync(fakeStateFile, "utf8"));
+  const turn = nativeState.threads.flatMap((thread) => thread.turns ?? []).find((item) => item.id === done.turnId);
+  assert.ok(turn);
+  turn.itemsView = "notLoaded";
+  fs.writeFileSync(fakeStateFile, JSON.stringify(nativeState));
+  const db = new DatabaseSync(path.join(stateDir, "state.sqlite"));
+  const row = db.prepare("SELECT payload_json FROM jobs WHERE id=?").get(job.jobId);
+  const payload = JSON.parse(row.payload_json);
+  payload.resultTruncated = true;
+  db.prepare("UPDATE jobs SET payload_json=? WHERE id=?").run(JSON.stringify(payload), job.jobId);
+  const page = await data(client, "result_page", { jobId: job.jobId, offset: 0, limit: 4096 });
+  assert.equal(page.provenance, "retained-final-answer");
+  assert.equal(page.completeness, "partial");
+  assert.equal(page.output, "available");
+  assert.equal(page.statusProvenance, "exact-native-terminal-turn");
+  assert.equal(page.nativeEvidence.status.value, "completed");
+  assert.match(page.text, /Handled the requested task/);
+  db.close();
+});
+
+test("compact result preview preserves its historical limit without a broken surrogate", { timeout: 20_000 }, async (t) => {
+  const { repo, connect, lifecycle, grant } = fixture(t, "preview-surrogate");
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+  const result = await data(client, "result", { jobId: job.jobId });
+  assert.equal(result.modelOutput.length, 2_499);
+  assert.equal(result.modelOutput, "a".repeat(2_499));
+  assert.equal(result.truncated, true);
+  assert.ok(done.turnId);
 });
 
 test("structured selection is normalized, replayed exactly, and forwarded to native turns", { timeout: 25_000 }, async (t) => {
@@ -714,7 +1152,7 @@ test("log append failure preserves the tracked native terminal receipt", (t) => 
 
 for (const stage of ["native-start", "native-completion"]) {
   test(`reconcile exact terminal outcome after worker exits at ${stage}`, { timeout: 20_000 }, async (t) => {
-    const { repo, env, connect, lifecycle, grant } = fixture(t, stage === "native-start" ? "interruptible-slow-task" : undefined);
+    const { repo, env, fakeStateFile, connect, lifecycle, grant } = fixture(t, stage === "native-start" ? "interruptible-slow-task" : undefined);
     lifecycle("SessionStart");
     grant();
     const jobId = `crash-${stage}`;
@@ -753,5 +1191,12 @@ for (const stage of ["native-start", "native-completion"]) {
     assert.equal(observed.turnId, unknown.turnId);
     assert.equal(observed.disposition, "native-terminal");
     assert.match((await data(client, "result", { jobId })).modelOutput, /Handled the requested task/);
+    const nativeState = JSON.parse(fs.readFileSync(fakeStateFile, "utf8"));
+    nativeState.threads = [];
+    fs.writeFileSync(fakeStateFile, JSON.stringify(nativeState));
+    const page = await data(client, "result_page", { jobId, offset: 0, limit: 4096 });
+    assert.equal(page.provenance, "settled-native-terminal");
+    assert.equal(page.completeness, "complete");
+    assert.match(page.text, /Handled the requested task/);
   });
 }

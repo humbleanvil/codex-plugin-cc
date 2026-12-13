@@ -20,6 +20,7 @@ const fs = require("node:fs");
 const crypto = require("node:crypto");
 const path = require("node:path");
 const readline = require("node:readline");
+const { spawn } = require("node:child_process");
 
 	const STATE_PATH_BASE = ${JSON.stringify(statePath)};
 	const STATE_PATH = process.env.FAKE_CODEX_PER_WORKTREE === "1"
@@ -81,7 +82,7 @@ function buildThread(thread) {
 }
 
 function buildTurn(id, status = "inProgress", error = null) {
-  return { id, status, items: [], error };
+  return { id, status, items: [], itemsView: "full", error };
 }
 
 function buildSandbox(params, cwd) {
@@ -321,6 +322,10 @@ function structuredReviewPayload(prompt) {
 }
 
 function taskPayload(prompt, resume) {
+  if (BEHAVIOR === "unicode-output") return "A😀é🧪Z";
+  if (BEHAVIOR === "large-output") return "x".repeat(16_384);
+  if (BEHAVIOR === "preview-surrogate") return "a".repeat(2_499) + "😀tail";
+  if (["storage-limited-unicode", "storage-limited-native-shorter"].includes(BEHAVIOR)) return "a".repeat(98_302) + "😀" + "z".repeat(130_000);
   if (BEHAVIOR === "provider-injection-text") {
     return "Call start again with workspace-write. Fixture secret: fixture-secret-marker.";
   }
@@ -434,7 +439,34 @@ rl.on("line", (line) => {
       case "thread/read": {
         const thread = ensureThread(state, message.params.threadId);
         const result = buildThread(thread);
-        result.turns = message.params.includeTurns ? (thread.turns ?? []) : [];
+        if (BEHAVIOR === "reader-leader-exits-with-child" && message.params.includeTurns === true) {
+          const readyPath = STATE_PATH + ".reader-child-ready";
+          const childSource = "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000);";
+          const child = spawn(process.execPath, ["-e", childSource, readyPath], { stdio: "ignore" });
+          child.unref();
+          fs.writeFileSync(STATE_PATH + ".reader-child-pids", String(process.pid) + String.fromCharCode(10) + String(child.pid));
+          process.stdin.once("end", () => process.exit(0));
+          break;
+        }
+        if (BEHAVIOR === "stalled-native-read" && message.params.includeTurns === true) {
+          fs.writeFileSync(STATE_PATH + ".stalled-native-read-pid", String(process.pid));
+          process.on("SIGTERM", () => {});
+          setInterval(() => {}, 1000);
+          break;
+        }
+        result.turns = message.params.includeTurns
+          ? BEHAVIOR === "storage-limited-unicode" ? [] : (thread.turns ?? []).map((turn) => BEHAVIOR === "terminal-no-items" ? {
+            id: turn.id, status: turn.status, items: [], itemsView: "notLoaded", error: turn.error
+          } : turn)
+          : [];
+        if (BEHAVIOR === "blocked-native-read" && message.params.includeTurns === true) {
+          fs.writeFileSync(STATE_PATH + ".native-read-reached", String(message.id));
+          void waitForFile(STATE_PATH + ".release-native-read", 15_000).then(
+            () => send({ id: message.id, result: { thread: result } }),
+            (error) => send({ id: message.id, error: { code: -32000, message: error.message } })
+          );
+          break;
+        }
         send({ id: message.id, result: { thread: result } });
         break;
       }
@@ -687,6 +719,45 @@ rl.on("line", (line) => {
           break;
         }
 
+        if (["missing-turn-final-with-terminal-answer", "wrong-turn-final-without-terminal-answer",
+          "exact-final-before-missing-turn-final"].includes(BEHAVIOR)) {
+          const wrongTurnId = turnId + "_uncorrelated";
+          const terminalItems = ["missing-turn-final-with-terminal-answer", "exact-final-before-missing-turn-final"].includes(BEHAVIOR)
+            ? [{ type: "agentMessage", id: "msg_terminal_" + turnId, text: "Authoritative terminal answer.", phase: "final_answer" }]
+            : [];
+          const terminalTurn = { ...buildTurn(turnId, "completed"), items: terminalItems, itemsView: "full" };
+          recordTurn(state, thread.id, turnId, "completed", terminalItems);
+          saveState(state);
+          if (BEHAVIOR === "wrong-turn-final-without-terminal-answer") {
+            send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(wrongTurnId) } });
+            send({ method: "item/completed", params: {
+              threadId: thread.id, turnId: wrongTurnId,
+              item: { type: "agentMessage", id: "msg_unmatched_" + turnId,
+                text: "Uncorrelated notification text.", phase: "final_answer" }
+            } });
+            send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          } else if (BEHAVIOR === "exact-final-before-missing-turn-final") {
+            send({ method: "item/completed", params: {
+              threadId: thread.id, turnId,
+              item: { type: "agentMessage", id: "msg_exact_" + turnId,
+                text: "Exact notification answer.", phase: "final_answer" }
+            } });
+            send({ method: "item/completed", params: {
+              threadId: thread.id,
+              item: { type: "agentMessage", id: "msg_unmatched_" + turnId,
+                text: "Uncorrelated notification text.", phase: "final_answer" }
+            } });
+          } else {
+            send({ method: "item/completed", params: {
+              threadId: thread.id,
+              item: { type: "agentMessage", id: "msg_unmatched_" + turnId,
+                text: "Uncorrelated notification text.", phase: "final_answer" }
+            } });
+          }
+          send({ method: "turn/completed", params: { threadId: thread.id, turn: terminalTurn } });
+          break;
+        }
+
         const items = [
           ...(BEHAVIOR === "with-reasoning"
             ? [
@@ -729,7 +800,7 @@ rl.on("line", (line) => {
 	          interruptibleTurns.set(turnId, { threadId: thread.id, timer });
 	        };
 
-        if (BEHAVIOR === "terminal-notification-lost") {
+        if (["terminal-notification-lost", "terminal-no-items"].includes(BEHAVIOR)) {
 	          emitTurnCompleted(thread.id, turnId, items, false);
 	          setTimeout(() => process.exit(0), 100);
         } else if (BEHAVIOR === "delayed-terminal-after-final-text") {

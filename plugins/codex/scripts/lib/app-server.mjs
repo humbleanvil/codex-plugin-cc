@@ -10,8 +10,8 @@
 import fs from "node:fs";
 import net from "node:net";
 import process from "node:process";
+import { performance } from "node:perf_hooks";
 import { spawn } from "node:child_process";
-import readline from "node:readline";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
 import { terminateProcessTree } from "./process.mjs";
@@ -76,6 +76,9 @@ class AppServerClientBase {
     /** @type {AppServerNotificationHandler | null} */
     this.notificationHandler = null;
     this.lineBuffer = "";
+    this.lineBufferBytes = 0;
+    this.maxLineBytes = Number.isSafeInteger(options.maxLineBytes) && options.maxLineBytes > 0
+      ? options.maxLineBytes : Number.MAX_SAFE_INTEGER;
     this.transport = "unknown";
     /** @type {string | null} */
     this.brokerEpoch = null;
@@ -124,13 +127,25 @@ class AppServerClientBase {
   }
 
   handleChunk(chunk) {
-    this.lineBuffer += chunk;
-    let newlineIndex = this.lineBuffer.indexOf("\n");
-    while (newlineIndex !== -1) {
-      const line = this.lineBuffer.slice(0, newlineIndex);
-      this.lineBuffer = this.lineBuffer.slice(newlineIndex + 1);
+    let remaining = chunk;
+    while (remaining.length > 0) {
+      const newlineIndex = remaining.indexOf("\n");
+      const fragment = newlineIndex === -1 ? remaining : remaining.slice(0, newlineIndex);
+      const fragmentBytes = Buffer.byteLength(fragment, "utf8");
+      if (this.lineBufferBytes + fragmentBytes > this.maxLineBytes) {
+        this.handleExit(createProtocolError("Codex app-server JSONL line exceeded the configured byte limit."));
+        this.lineBuffer = "";
+        this.lineBufferBytes = 0;
+        return;
+      }
+      this.lineBuffer += fragment;
+      this.lineBufferBytes += fragmentBytes;
+      if (newlineIndex === -1) return;
+      const line = this.lineBuffer;
+      this.lineBuffer = "";
+      this.lineBufferBytes = 0;
       this.handleLine(line);
-      newlineIndex = this.lineBuffer.indexOf("\n");
+      remaining = remaining.slice(newlineIndex + 1);
     }
   }
 
@@ -211,8 +226,18 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       env: this.options.env ?? process.env,
       stdio: ["pipe", "pipe", "pipe"],
       shell: process.platform === "win32" ? (process.env.SHELL || true) : false,
+      detached: this.options.boundedOwnedProcess === true && process.platform !== "win32",
       windowsHide: true
     });
+    this.processClosed = false;
+    this.processClosePromise = new Promise((resolve) => {
+      this.proc.once("close", () => {
+        this.processClosed = true;
+        resolve();
+      });
+    });
+    /** @type {Promise<void> | null} */
+    this.closePromise = null;
 
     this.proc.stdout.setEncoding("utf8");
     this.proc.stderr.setEncoding("utf8");
@@ -236,10 +261,7 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.handleExit(detail);
     });
 
-    this.readline = readline.createInterface({ input: this.proc.stdout });
-    this.readline.on("line", (line) => {
-      this.handleLine(line);
-    });
+    this.proc.stdout.on("data", (chunk) => this.handleChunk(chunk));
 
     try {
       await withTimeout(this.request("initialize", {
@@ -254,16 +276,18 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
   }
 
   async close() {
+    if (this.options.boundedOwnedProcess === true) {
+      this.closePromise ??= this.closeOwnedProcess();
+      await this.closePromise;
+      return;
+    }
+
     if (this.closed) {
       await this.exitPromise;
       return;
     }
 
     this.closed = true;
-
-    if (this.readline) {
-      this.readline.close();
-    }
 
     if (this.proc && !this.proc.killed) {
       this.proc.stdin.end();
@@ -287,6 +311,79 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     }
 
     await this.exitPromise;
+  }
+
+  async closeOwnedProcess() {
+    this.closed = true;
+    const proc = this.proc;
+    if (!proc) return;
+
+    try { proc.stdin.end(); } catch {}
+    if (await this.waitForOwnedProcessGone(150)) return;
+
+    this.signalOwnedProcess("SIGTERM");
+    if (await this.waitForOwnedProcessGone(250)) return;
+
+    this.signalOwnedProcess("SIGKILL");
+    if (!await this.waitForOwnedProcessGone(1000)) {
+      throw new Error("Timed out disposing the exact native Codex app-server process tree.");
+    }
+  }
+
+  async waitForOwnedProcessGone(timeoutMs) {
+    const pid = this.proc?.pid;
+    if (!Number.isInteger(pid)) return true;
+    if (process.platform === "win32") return this.waitForProcessClose(timeoutMs);
+
+    const deadline = performance.now() + timeoutMs;
+    while (this.ownedProcessGroupExists(pid)) {
+      const remainingMs = deadline - performance.now();
+      if (remainingMs <= 0) return false;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(25, remainingMs)));
+    }
+    return true;
+  }
+
+  ownedProcessGroupExists(pid) {
+    try {
+      process.kill(-pid, 0);
+      return true;
+    } catch (error) {
+      if (error?.code === "ESRCH") return false;
+      return true;
+    }
+  }
+
+  async waitForProcessClose(timeoutMs) {
+    if (this.processClosed) return true;
+    let timer;
+    return Promise.race([
+      this.processClosePromise.then(() => true),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); })
+    ]).finally(() => clearTimeout(timer));
+  }
+
+  signalOwnedProcess(signal) {
+    const pid = this.proc?.pid;
+    if (!Number.isInteger(pid)) return;
+    if (process.platform === "win32") {
+      if (this.processClosed) return;
+      try { terminateProcessTree(pid, { timeoutMs: 750 }); } catch {}
+      if (this.proc.exitCode === null && this.proc.signalCode === null) {
+        try { this.proc.kill(signal); } catch {}
+      }
+      return;
+    }
+    try {
+      if (this.options.boundedOwnedProcess === true) {
+        process.kill(-pid, signal);
+      } else if (!this.processClosed) {
+        this.proc.kill(signal);
+      }
+    } catch (error) {
+      if (error?.code === "ESRCH") return;
+      try { this.proc.kill(signal); } catch {}
+    }
   }
 
   sendMessage(message) {

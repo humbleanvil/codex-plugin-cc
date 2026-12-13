@@ -557,6 +557,9 @@ async function executeTaskRun(request) {
     usage: result.usage ?? null,
     nativeSelection: result.nativeSelection ?? null,
     rawOutput,
+    outputCapture: result.finalOutputObserved && result.threadId && result.turnId
+      ? { source: "app-server-final-answer-item", threadId: result.threadId, turnId: result.turnId, complete: true }
+      : null,
     touchedFiles: result.touchedFiles,
     reasoningSummary: result.reasoningSummary
   };
