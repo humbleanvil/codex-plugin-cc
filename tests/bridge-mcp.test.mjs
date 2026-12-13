@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
@@ -152,10 +153,14 @@ function fixture(t, behavior, isolatedNative = false) {
     nativeReaderChildPidsFile: `${fakeStateFile}.reader-child-pids` };
 }
 
-const start = (worktree, overrides = {}) => ({
-  requestId: "request-1", worktree, taskKey: "synthetic-task", role: "reviewer",
-  permissionProfile: "read-only", prompt: "Review the disposable repository.", ...overrides
-});
+const start = (worktree, overrides = {}) => {
+  const args = {
+    requestId: "request-1", worktree, taskKey: "synthetic-task", role: "reviewer",
+    permissionProfile: "read-only", prompt: "Review the disposable repository.", ...overrides
+  };
+  if (Object.hasOwn(overrides, "profile") && !Object.hasOwn(overrides, "role")) delete args.role;
+  return args;
+};
 
 test("MCP start schema advertises optional model and effort controls", { timeout: 10_000 }, async (t) => {
   const { connect } = fixture(t);
@@ -173,6 +178,116 @@ test("MCP start schema advertises optional model and effort controls", { timeout
   assert.equal(startTool.inputSchema.required.includes("effort"), false);
   const resultPageTool = response.result.tools.find((item) => item.name === "result_page");
   assert.deepEqual(resultPageTool.inputSchema.properties.limit, { type: "integer", minimum: 1, maximum: 4096 });
+});
+
+test("packaged role defaults, instruction provenance, and exact resume survive the native thread lifecycle", { timeout: 20_000 }, async (t) => {
+  const { repo, connect, lifecycle, grant, fakeStateFile } = fixture(t);
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const first = await data(client, "start", start(repo, {
+    requestId: "packaged-researcher", profile: "researcher", prompt: "Inspect the fixture source."
+  }));
+  assert.equal(first.roleProfile.id, "researcher");
+  assert.equal(first.roleProfile.revision, "1.0.0");
+  assert.match(first.roleProfile.instructionsSha256, /^[a-f0-9]{64}$/);
+  assert.equal(first.selection.resolved.model, "gpt-6-luna");
+  assert.equal(first.selection.resolved.effort, "low");
+  assert.equal(first.selection.resolved.modelSource, "profile-default");
+  assert.equal((await data(client, "wait", { jobId: first.jobId, timeoutMs: 12_000 })).status, "completed");
+
+  const nativeFirst = JSON.parse(fs.readFileSync(fakeStateFile, "utf8"));
+  assert.equal(nativeFirst.lastThreadStart.model, "gpt-6-luna");
+  assert.match(nativeFirst.lastThreadStart.developerInstructions, /Packaged role: researcher/);
+  assert.equal(nativeFirst.lastThreadStart.sandbox, "read-only");
+  assert.equal(nativeFirst.lastThreadStart.approvalPolicy, "never");
+  assert.equal(nativeFirst.lastTurnStart.model, "gpt-6-luna");
+  assert.equal(nativeFirst.lastTurnStart.effort, "low");
+
+  const prior = await data(client, "result", { jobId: first.jobId });
+  assert.deepEqual(prior.selection.turnEffective, { model: null, effort: null, provenance: "unknown" });
+  const firstPage = await data(client, "result_page", { jobId: first.jobId, offset: 0, limit: 256 });
+  assert.deepEqual(firstPage.roleProfile, first.roleProfile);
+  assert.equal(firstPage.permissionProfile, "read-only");
+  assert.deepEqual(firstPage.selection.resolved, first.selection.resolved);
+  assert.equal(firstPage.selection.turnEffective.provenance, "unknown");
+  const resumed = await data(client, "resume", {
+    jobId: first.jobId, requestId: "packaged-researcher-resume", prompt: "Continue with the interface facts."
+  });
+  assert.deepEqual(resumed.roleProfile, first.roleProfile);
+  assert.deepEqual(resumed.selection.resolved, first.selection.resolved);
+  assert.equal((await data(client, "wait", { jobId: resumed.jobId, timeoutMs: 12_000 })).status, "completed");
+  const nativeResumed = JSON.parse(fs.readFileSync(fakeStateFile, "utf8"));
+  assert.equal(nativeResumed.lastThreadResume.threadId, prior.threadId);
+  assert.equal(nativeResumed.lastThreadResume.model, "gpt-6-luna");
+  assert.equal(nativeResumed.lastThreadResume.developerInstructions, nativeFirst.lastThreadStart.developerInstructions);
+  assert.equal(nativeResumed.lastThreadResume.sandbox, "read-only");
+  assert.equal(nativeResumed.lastTurnStart.threadId, prior.threadId);
+  assert.equal(nativeResumed.lastTurnStart.model, "gpt-6-luna");
+  assert.equal(nativeResumed.lastTurnStart.effort, "low");
+});
+
+test("packaged role and selection errors fail before admission while legacy compatibility remains explicit", { timeout: 20_000 }, async (t) => {
+  const { repo, connect, lifecycle, grant, fakeStateFile, env } = fixture(t);
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const calls = [
+    start(repo, { requestId: "unknown-role", profile: "investigatr" }),
+    start(repo, { requestId: "both-selectors", role: "reviewer", profile: "reviewer" }),
+    start(repo, { requestId: "writer-researcher", profile: "researcher", permissionProfile: "workspace-write" }),
+    start(repo, { requestId: "unsupported-model", profile: "reviewer", model: "gpt-99-unknown" }),
+    start(repo, { requestId: "unsupported-effort", profile: "researcher", model: "gpt-6-luna", effort: "ultra" })
+  ];
+  for (const args of calls) assert.equal((await client.call("start", args)).isError, true);
+
+  const legacy = await data(client, "start", start(repo, {
+    requestId: "explicit-legacy", role: "custom-agent", prompt: "Run the compatibility fixture.", model: "gpt-6.2-sol", effort: "medium"
+  }));
+  assert.equal(legacy.roleProfile, undefined);
+  assert.equal((await data(client, "wait", { jobId: legacy.jobId, timeoutMs: 12_000 })).status, "completed");
+  const native = JSON.parse(fs.readFileSync(fakeStateFile, "utf8"));
+  assert.equal(native.lastThreadStart.model, "gpt-6.2-sol");
+  assert.equal(native.lastThreadStart.developerInstructions, null);
+  assert.equal(native.lastTurnStart.effort, "medium");
+
+  const collidingLegacy = await data(client, "start", start(repo, {
+    requestId: "legacy-profile-collision", role: "reviewer", prompt: "Use the historical reviewer label."
+  }));
+  assert.equal(collidingLegacy.roleProfile, undefined);
+  assert.equal((await data(client, "wait", { jobId: collidingLegacy.jobId, timeoutMs: 12_000 })).status, "completed");
+  const legacyPage = await data(client, "result_page", { jobId: collidingLegacy.jobId, offset: 0, limit: 4096 });
+  const legacyRow = run(process.execPath, ["--input-type=module", "-e", `
+    import * as state from ${JSON.stringify(stateModule.href)};
+    const job = state.getCoordinatorJob("session-a", ${JSON.stringify(collidingLegacy.jobId)});
+    process.stdout.write(JSON.stringify(job));
+  `], { cwd: repo, env });
+  assert.equal(legacyRow.status, 0, legacyRow.stderr);
+  const row = JSON.parse(legacyRow.stdout);
+  const historicalToken = createHash("sha256").update(JSON.stringify({
+    jobId: row.id, sessionId: row.sessionId, ownerSessionGeneration: row.ownerSessionGeneration,
+    repositoryId: row.repositoryId, worktreeId: row.worktreeId, grantGeneration: row.grantGeneration,
+    permissionProfile: row.permissionProfile, status: row.status, threadId: row.threadId, turnId: row.turnId,
+    source: legacyPage.provenance, complete: legacyPage.completeness === "complete",
+    text: legacyPage.text
+  })).digest("hex");
+  assert.equal(legacyPage.sourceToken, historicalToken);
+
+  const explicit = await data(client, "start", start(repo, {
+    requestId: "explicit-profile-model", profile: "reviewer", prompt: "Review with the explicit supported selection.",
+    model: "gpt-6.1-sol", effort: "ultra"
+  }));
+  assert.equal(explicit.selection.requested.model, "gpt-6.1-sol");
+  assert.equal(explicit.selection.requested.effort, "ultra");
+  assert.equal(explicit.selection.resolved.model, "gpt-6.1-sol");
+  assert.equal(explicit.selection.resolved.effort, "ultra");
+  assert.equal(explicit.selection.resolved.modelSource, "request");
+  assert.equal((await data(client, "wait", { jobId: explicit.jobId, timeoutMs: 12_000 })).status, "completed");
+  const nativeExplicit = JSON.parse(fs.readFileSync(fakeStateFile, "utf8"));
+  assert.equal(nativeExplicit.lastThreadStart.model, "gpt-6.1-sol");
+  assert.match(nativeExplicit.lastThreadStart.developerInstructions, /Packaged role: reviewer/);
+  assert.equal(nativeExplicit.lastTurnStart.model, "gpt-6.1-sol");
+  assert.equal(nativeExplicit.lastTurnStart.effort, "ultra");
 });
 
 async function data(client, name, args) {
@@ -746,8 +861,8 @@ test("MCP rejects scope escape, privilege escalation and another session's job",
   }
   assert.equal((await owner.call("start", start(repo, { permissionProfile: "workspace-write" }))).isError, true);
   const writeEnabled = await connect(repo, "session-a", "1");
-  const reviewerWrite = await writeEnabled.call("start", start(repo, { permissionProfile: "workspace-write" }));
-  assert.match(reviewerWrite.content[0].text, /reviewer role requires read-only/);
+  const reviewerWrite = await writeEnabled.call("start", start(repo, { role: "reviewer", permissionProfile: "workspace-write" }));
+  assert.equal(reviewerWrite.isError, true);
   assert.equal((await owner.call("start", start(repo, { shell: "echo ignored" }))).isError, true);
 
   const job = await data(owner, "start", start(repo));
@@ -994,7 +1109,7 @@ test("omitted selections replay an existing v1.1 request receipt", { timeout: 15
 
   const client = await connect();
   const replay = await data(client, "start", start(repo, {
-    requestId: "v1.1-request", taskKey: "v1.1-task", prompt: "Legacy default request."
+        requestId: "v1.1-request", taskKey: "v1.1-task", role: "reviewer", prompt: "Legacy default request."
   }));
   assert.equal(replay.admitted, false);
   assert.equal(replay.jobId, "v1.1-job");

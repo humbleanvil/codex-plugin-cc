@@ -665,6 +665,39 @@ test("multiprocess admission is idempotent and active task keys stay exclusive",
   }
 });
 
+test("packaged profile replay returns its admitted request across later default and instruction revisions", () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    const original = admission(workspace, { id: "profile-job-1", requestId: "profile-request", role: "profile:reviewer" });
+    original.fingerprintRequest = { prompt: "review exact task", write: false, delegated: true, profile: "reviewer" };
+    original.job.roleProfile = { id: "reviewer", revision: "1.0.0", instructionsSha256: "a".repeat(64) };
+    original.request = {
+      prompt: "review exact task", model: "gpt-6.2-sol", effort: "high",
+      developerInstructions: "Packaged reviewer instructions revision one."
+    };
+    const admitted = admitJob(workspace, original);
+    assert.equal(admitted.created, true);
+
+    const retry = admission(workspace, { id: "profile-job-2", requestId: "profile-request", role: "profile:reviewer" });
+    retry.fingerprintRequest = { ...original.fingerprintRequest };
+    retry.prepare = () => { throw new Error("removed model must not be revalidated for an identical receipt"); };
+    const replay = admitJob(workspace, retry);
+    assert.equal(replay.created, false);
+    assert.equal(replay.duplicate, true);
+    assert.equal(replay.job.id, "profile-job-1");
+    assert.equal(replay.job.roleProfile.revision, "1.0.0");
+    assert.equal(replay.job.request.model, "gpt-6.2-sol");
+    assert.equal(replay.job.request.developerInstructions, "Packaged reviewer instructions revision one.");
+
+    const changedTask = { ...retry, requestId: "profile-request", prepare: undefined,
+      fingerprintRequest: { ...retry.fingerprintRequest, prompt: "changed task" } };
+    assert.throws(() => admitJob(workspace, changedTask), /reused with different task data/);
+  } finally {
+    cleanup();
+  }
+});
+
 test("writer admission is fenced across linked worktrees while read-only work remains independent", () => {
   const cleanup = usePluginData();
   const worktreeParent = makeTempDir();

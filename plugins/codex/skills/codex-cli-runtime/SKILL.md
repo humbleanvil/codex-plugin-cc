@@ -33,7 +33,7 @@ Command selection:
 - `--resume`: use `task --resume-last` only when the user explicitly supplies this routing flag.
 - `--fresh`: always use a fresh `task` run, even if the request sounds like a follow-up.
 - Never infer continuation from the task wording or repository history. Without explicit `--resume`, use a fresh `task` run.
-- `--effort`: accepted values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`.
+- `--effort`: accepted values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`.
 - `task --resume-last`: internal helper used only for the explicit `--resume` choice in `/codex:rescue`.
 
 Safety rules:

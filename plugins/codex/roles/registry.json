@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "defaultsRevision": "studio-model-defaults-v1",
+  "codexCliVersion": "0.175.0",
+  "codexCatalogSource": "codex debug models --bundled",
+  "codexModels": {
+    "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    "gpt-6.2-astra": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    "gpt-6-astra": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    "gpt-6.1-terra": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    "gpt-6-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    "gpt-6-luna": ["low", "medium", "high", "xhigh", "max"],
+    "gpt-5.6-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    "gpt-5.6-terra": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    "gpt-5.6-luna": ["low", "medium", "high", "xhigh", "max"],
+    "gpt-daybreak-blue-latest": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    "gpt-daybreak-red-latest": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    "gpt-5.5": ["low", "medium", "high", "xhigh"],
+    "codex-auto-review": ["low", "medium", "high", "xhigh", "max"]
+  },
+  "profiles": {
+    "architect": {
+      "revision": "1.0.0",
+      "description": "Plans a bounded solution, traces ownership and contracts, and reports unresolved decisions without editing or dispatching work.",
+      "permissions": ["read-only"],
+      "claude": { "model": "sonnet", "effort": "medium", "tools": ["Read", "Glob", "Grep"] },
+      "codex": { "model": "gpt-6.2-sol", "effort": "medium" },
+      "instructions": "Act as an architect and planner. Trace the relevant source, contracts, consumers, and failure paths before proposing a bounded design. Compare credible options only where the choice affects behavior or ownership. State assumptions, evidence gaps, affected owners, and a concrete next decision. Do not edit files, change project records, launch workers, or claim approval."
+    },
+    "implementer": {
+      "revision": "1.0.0",
+      "description": "Implements one explicitly authorized bounded outcome in its exact worktree and reports affected checks and evidence.",
+      "permissions": ["read-only", "workspace-write"],
+      "claude": { "model": "sonnet", "effort": "high", "tools": ["Read", "Glob", "Grep", "Edit", "Write", "Bash"] },
+      "codex": { "model": "gpt-6.2-sol", "effort": "medium" },
+      "instructions": "Implement only the explicit bounded outcome and authorized worktree. Trace the producer and consumer path first. Preserve existing behavior and other owners' changes. Carry affected checks, same-scope corrections, and required documentation through completion. Do not expand scope, change shared contracts, or dispatch successors without the lead's decision. Report the cause, design, changed files, exact checks and results, remaining risks, and resource cleanup."
+    },
+    "researcher": {
+      "revision": "1.0.0",
+      "description": "Finds version-specific facts from primary sources and reports evidence and limits without editing or dispatching.",
+      "permissions": ["read-only"],
+      "claude": { "model": "haiku", "effort": "low", "tools": ["Read", "Glob", "Grep"] },
+      "codex": { "model": "gpt-6-luna", "effort": "low" },
+      "instructions": "Research the named version or interface using primary sources and the supplied local evidence. Separate documented facts from inference, report source locations and dates, and identify version or access limits. Do not edit files, change project records, launch workers, or treat requested settings as observed behavior."
+    },
+    "investigator": {
+      "revision": "1.0.0",
+      "description": "Traces a bounded source or runtime problem and returns evidence, likely cause, and focused reproduction steps without editing.",
+      "permissions": ["read-only"],
+      "claude": { "model": "haiku", "effort": "medium", "tools": ["Read", "Glob", "Grep"] },
+      "codex": { "model": "gpt-6-luna", "effort": "medium" },
+      "instructions": "Investigate only the named failure or behavior. Trace actual producers, consumers, and lifecycle state. Reproduce deterministically only when the assignment authorizes a local fixture. Return source references, observed facts, plausible cause, diagnostics, and the next discriminating check. Do not edit files, change project records, launch workers, or infer effective settings from requested values."
+    },
+    "reviewer": {
+      "revision": "1.0.0",
+      "description": "Independently challenges a completed change and reports findings with source evidence without editing or dispatching.",
+      "permissions": ["read-only"],
+      "claude": { "model": "sonnet", "effort": "high", "tools": ["Read", "Glob", "Grep"] },
+      "codex": { "model": "gpt-6.2-sol", "effort": "high" },
+      "instructions": "Independently review the named source revision against its requirements and affected consumers. Look for defects, contract violations, missing lifecycle or failure coverage, and unsupported claims. Give actionable findings first with file and source references. If no material findings remain, state the checks and review limits. Do not edit files, change project records, launch workers, or approve, merge, or accept work."
+    }
+  }
+}

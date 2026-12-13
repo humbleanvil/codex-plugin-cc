@@ -1473,7 +1473,8 @@ function canonicalJson(value) {
 }
 
 export function admitJob(cwd, admission) {
-  const { requestId, repositoryRoot, worktreeRoot, taskKey, role, job, request } = admission ?? {};
+  const { requestId, repositoryRoot, worktreeRoot, taskKey } = admission ?? {};
+  let { role, job, request } = admission ?? {};
   if (![requestId, taskKey, role].every((value) => typeof value === "string" && value.length > 0)) {
     throw new Error("Durable job admission requires requestId, taskKey and role.");
   }
@@ -1491,7 +1492,8 @@ export function admitJob(cwd, admission) {
   }
   const coordinatorId = ownerSessionId ?? "manual-cli";
   const writable = Boolean(job.write || job.permissionProfile === "workspace-write" || request?.write);
-  const fingerprint = createHash("sha256").update(canonicalJson({ repositoryId: identity.repositoryId, worktreeId: identity.worktreeId, taskKey, role, ownerSessionId, request })).digest("hex");
+  const fingerprintRequest = admission.fingerprintRequest ?? request;
+  const fingerprint = createHash("sha256").update(canonicalJson({ repositoryId: identity.repositoryId, worktreeId: identity.worktreeId, taskKey, role, ownerSessionId, request: fingerprintRequest })).digest("hex");
   const db = openStore(cwd);
   const stateDir = resolveStateDir();
   try {
@@ -1516,6 +1518,12 @@ export function admitJob(cwd, admission) {
       }
       db.exec("COMMIT");
       return { created: false, duplicate: true, job: getJobRow(db, priorRequest.job_id, identity.worktreeId) };
+    }
+    if (typeof admission.prepare === "function") {
+      const prepared = admission.prepare({ role, job, request });
+      if (prepared?.role) role = prepared.role;
+      if (prepared?.job) job = { ...job, ...prepared.job };
+      if (prepared?.request) request = { ...request, ...prepared.request };
     }
     const duplicateReadOnly = !writable ? db.prepare(`SELECT id FROM jobs WHERE worktree_id=? AND task_key=? AND role=? AND durable=1
       AND writable=0 AND status IN ('queued','running','unknown') LIMIT 1`).get(identity.worktreeId, taskKey, role) : null;

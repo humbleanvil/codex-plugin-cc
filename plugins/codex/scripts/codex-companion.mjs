@@ -24,6 +24,7 @@ import {
     runAppServerTurn
   } from "./lib/codex.mjs";
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
+import { validatePersistedRole } from "./lib/role-profiles.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
 import { binaryAvailable, runCommandChecked } from "./lib/process.mjs";
@@ -76,7 +77,7 @@ const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const REVIEW_SCHEMA = path.join(ROOT_DIR, "schemas", "review-output.schema.json");
 const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 2000;
-const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh"]);
+const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const MODEL_ALIASES = new Map([["spark", "gpt-5.3-codex-spark"]]);
 const STOP_REVIEW_TASK_MARKER = "Run a stop-gate review of the previous Claude turn.";
 
@@ -87,7 +88,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--task-key <id>] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--task-key <id>] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
@@ -132,7 +133,7 @@ export function normalizeReasoningEffort(effort) {
   }
   if (!VALID_REASONING_EFFORTS.has(normalized)) {
     throw new Error(
-      `Unsupported reasoning effort "${effort}". Use one of: none, minimal, low, medium, high, xhigh.`
+      `Unsupported reasoning effort "${effort}". Use one of: none, minimal, low, medium, high, xhigh, max, ultra.`
     );
   }
   return normalized;
@@ -486,6 +487,7 @@ async function executeReviewRun(request) {
 
 
 async function executeTaskRun(request) {
+  validatePersistedRole(request.jobRecord, request);
   const workspaceRoot = resolveWorkspaceRoot(request.cwd);
   ensureCodexAvailable(request.cwd);
 
@@ -525,6 +527,7 @@ async function executeTaskRun(request) {
     defaultPrompt: resumeThreadId ? DEFAULT_CONTINUE_PROMPT : "",
     model: request.model,
     effort: request.effort,
+    developerInstructions: request.developerInstructions,
     sandbox: request.write ? "workspace-write" : "read-only",
     onProgress: request.onProgress,
     persistThread: true,
@@ -758,7 +761,8 @@ export function enqueueDelegatedTask(input) {
     sessionId: input.ownerSessionId,
     sourceCut: input.sourceCut,
     resumeFromJobId: input.resumeFromJobId ?? null,
-    permissionProfile: input.permissionProfile
+    permissionProfile: input.permissionProfile,
+    ...(input.roleProfile ? { roleProfile: input.roleProfile } : {})
   };
   const request = {
     cwd: input.worktreeRoot,
@@ -766,6 +770,8 @@ export function enqueueDelegatedTask(input) {
     write,
     resumeThreadId: input.resumeThreadId ?? null,
     delegated: true,
+    ...(input.developerInstructions ? { developerInstructions: input.developerInstructions } : {}),
+    ...(input.selection ? { selection: input.selection } : {}),
     ...(input.model !== undefined ? { model: input.model } : {}),
     ...(input.effort !== undefined ? { effort: input.effort } : {})
   };
@@ -780,7 +786,21 @@ export function enqueueDelegatedTask(input) {
     ownerSessionId: input.ownerSessionId,
     ownerSessionGeneration: input.ownerSessionGeneration,
     job,
-    request
+    request,
+    ...(input.prepare ? { prepare: () => {
+      const resolved = input.prepare();
+      return {
+        role: input.role,
+        job: resolved.roleProfile ? { roleProfile: resolved.roleProfile } : {},
+        request: {
+          ...(resolved.instructions ? { developerInstructions: resolved.instructions } : {}),
+          ...(resolved.selection ? { selection: resolved.selection } : {}),
+          ...(resolved.model !== undefined ? { model: resolved.model } : {}),
+          ...(resolved.effort !== undefined ? { effort: resolved.effort } : {})
+        }
+      };
+    } } : {}),
+    ...(input.fingerprintRequest ? { fingerprintRequest: input.fingerprintRequest } : {})
   });
   if (admission.created) {
     launchAdmittedTask(admission.job);
@@ -947,6 +967,7 @@ async function handleTaskWorker(argv) {
   await runTrackedJob(job, (ownerContext) => executeTaskRun({
     ...request,
     jobId: job.id,
+    jobRecord: job,
     ownerContext,
     sourceCut: job.sourceCut,
     onProgress: createTrackedProgress(job, { logFile, ownerContext })

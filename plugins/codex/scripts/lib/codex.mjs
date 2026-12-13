@@ -81,6 +81,7 @@ function buildThreadParams(cwd, options = {}) {
   return {
     cwd,
     model: options.model ?? null,
+    ...(typeof options.developerInstructions === "string" ? { developerInstructions: options.developerInstructions } : {}),
     approvalPolicy: options.approvalPolicy ?? "never",
     sandbox: options.sandbox ?? "read-only",
     serviceName: SERVICE_NAME,
@@ -94,6 +95,7 @@ function buildResumeParams(threadId, cwd, options = {}) {
     threadId,
     cwd,
     model: options.model ?? null,
+    ...(typeof options.developerInstructions === "string" ? { developerInstructions: options.developerInstructions } : {}),
     approvalPolicy: options.approvalPolicy ?? "never",
     sandbox: options.sandbox ?? "read-only"
   };
@@ -1416,6 +1418,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       emitProgress(options.onProgress, `Resuming thread ${options.resumeThreadId}.`, "starting");
       const response = await resumeThread(client, options.resumeThreadId, cwd, {
         model: options.model,
+        developerInstructions: options.developerInstructions,
         sandbox,
         ephemeral: false
       });
@@ -1432,6 +1435,7 @@ export async function runAppServerTurn(cwd, options = {}) {
       emitProgress(options.onProgress, "Starting Codex task thread.", "starting");
       const response = await startThread(client, cwd, {
         model: options.model,
+        developerInstructions: options.developerInstructions,
         sandbox,
         ephemeral: durable || options.persistThread ? false : true,
         threadName: options.persistThread ? options.threadName : options.threadName ?? null
