@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -16,6 +17,7 @@ const nativeModule = new URL("../plugins/codex/scripts/lib/codex.mjs", import.me
 const brokerModule = new URL("../plugins/codex/scripts/lib/broker-lifecycle.mjs", import.meta.url);
 const companion = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 const hook = fileURLToPath(new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url));
+const pluginVersion = JSON.parse(fs.readFileSync(new URL("../plugins/codex/.claude-plugin/plugin.json", import.meta.url), "utf8")).version;
 
 function checkedGit(cwd, ...args) {
   const result = run("git", args, { cwd });
@@ -112,7 +114,7 @@ function fixture(t, behavior, isolatedNative = false) {
     const initialized = await request("initialize", { protocolVersion: "2025-11-25", capabilities: {},
       clientInfo: { name: "test", version: "1" } });
     assert.equal(initialized.result.protocolVersion, "2025-11-25");
-    assert.deepEqual(initialized.result.serverInfo, { name: "codex-bridge", version: "1.2.0" });
+    assert.deepEqual(initialized.result.serverInfo, { name: "codex-bridge", version: pluginVersion });
     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
     return {
       async listTools() {
@@ -163,6 +165,8 @@ test("MCP start schema advertises optional model and effort controls", { timeout
   });
   assert.equal(startTool.inputSchema.required.includes("model"), false);
   assert.equal(startTool.inputSchema.required.includes("effort"), false);
+  const resultPageTool = response.result.tools.find((item) => item.name === "result_page");
+  assert.deepEqual(resultPageTool.inputSchema.properties.limit, { type: "integer", minimum: 1, maximum: 4096 });
 });
 
 async function data(client, name, args) {
@@ -219,6 +223,31 @@ test("structured delegation survives a lost client reply, compaction and exact r
   });
   assert.deepEqual(result.selection.requested, { model: null, effort: null, provenance: "not-specified" });
   assert.equal(result.selection.turnEffective.provenance, "unknown");
+  const firstPage = await data(recovered, "result_page", { jobId: first.jobId, offset: 0, limit: 8 });
+  assert.equal(firstPage.jobId, first.jobId);
+  assert.equal(firstPage.threadId, first.threadId);
+  assert.equal(firstPage.turnId, first.turnId);
+  assert.equal(firstPage.completeness, "complete");
+  assert.equal(firstPage.output, "available");
+  assert.deepEqual(firstPage.nativeEvidence.model, { value: null, provenance: "unknown; supported protocol has no per-turn model field" });
+  assert.deepEqual(firstPage.nativeEvidence.identity, { threadId: first.threadId, turnId: first.turnId });
+  assert.equal(firstPage.nativeEvidence.status.value, "completed");
+  assert.match(firstPage.nativeEvidence.usage.provenance, /not verified turn-only usage/);
+  assert.equal(firstPage.offset, 0);
+  assert.ok(firstPage.nextOffset <= firstPage.total);
+  assert.deepEqual(await data(recovered, "result_page", { jobId: first.jobId, offset: 0, limit: 8 }), firstPage);
+  assert.equal((await recovered.call("result_page", { jobId: first.jobId, offset: firstPage.nextOffset,
+    limit: 8, sourceToken: "0".repeat(64) })).isError, true);
+  let pageOffset = 0;
+  let pagedOutput = "";
+  do {
+    const page = await data(recovered, "result_page", { jobId: first.jobId, offset: pageOffset, limit: 8,
+      ...(pageOffset ? { sourceToken: firstPage.sourceToken } : {}) });
+    pagedOutput += page.text;
+    pageOffset = page.nextOffset;
+    if (page.eof) break;
+  } while (true);
+  assert.equal(pagedOutput, result.modelOutput);
   const log = await data(recovered, "read_log", { jobId: first.jobId, offset: 0 });
   assert.ok(log.nextOffset > 0);
   assert.equal((await data(recovered, "ack", { jobId: first.jobId })).acknowledged, true);
@@ -228,6 +257,128 @@ test("structured delegation survives a lost client reply, compaction and exact r
   assert.equal(second.status, "completed");
   assert.equal(second.threadId, first.threadId);
   assert.notEqual(second.turnId, first.turnId);
+});
+
+test("result pages preserve Unicode code points and exact terminal identity", { timeout: 20_000 }, async (t) => {
+  const { repo, stateDir, connect, lifecycle, grant } = fixture(t, "unicode-output");
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+  assert.equal(done.status, "completed");
+  const pieces = [];
+  let offset = 0;
+  let sourceToken;
+  while (true) {
+    const page = await data(client, "result_page", { jobId: job.jobId, offset, limit: 2,
+      ...(sourceToken ? { sourceToken } : {}) });
+    assert.equal(page.threadId, done.threadId);
+    assert.equal(page.turnId, done.turnId);
+    assert.equal(page.nativeEvidence.status.value, "completed");
+    assert.deepEqual(page.selection.requested, { model: null, effort: null, provenance: "not-specified" });
+    sourceToken ??= page.sourceToken;
+    pieces.push(page.text);
+    assert.equal(Array.from(page.text).length, page.nextOffset - offset);
+    offset = page.nextOffset;
+    if (page.eof) break;
+  }
+  assert.equal(pieces.join(""), "A😀é🧪Z");
+  assert.equal(offset, 5);
+  const db = new DatabaseSync(path.join(stateDir, "state.sqlite"));
+  db.prepare("UPDATE worktree_grants SET revoked_at=? WHERE session_id=? AND worktree_id=?")
+    .run(new Date().toISOString(), "session-a", done.worktreeId);
+  assert.equal((await client.call("result_page", { jobId: job.jobId, offset: 0, limit: 2 })).isError, true);
+  db.close();
+});
+
+test("result pages recover exact native output, pin page source, and reject revoked grants", { timeout: 20_000 }, async (t) => {
+  const { repo, stateDir, connect, lifecycle, grant } = fixture(t);
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+  const db = new DatabaseSync(path.join(stateDir, "state.sqlite"));
+  const row = db.prepare("SELECT payload_json FROM jobs WHERE id=?").get(job.jobId);
+  const payload = JSON.parse(row.payload_json);
+  payload.result.outputCapture = null;
+  payload.resultTruncated = true;
+  db.prepare("UPDATE jobs SET payload_json=? WHERE id=?").run(JSON.stringify(payload), job.jobId);
+  const first = await data(client, "result_page", { jobId: job.jobId, offset: 0, limit: 5 });
+  assert.equal(first.provenance, "exact-native-terminal-turn");
+  assert.equal(first.completeness, "complete");
+  assert.equal(first.nativeStatus, "completed");
+  assert.equal(first.threadId, done.threadId);
+  assert.equal(first.turnId, done.turnId);
+  const next = await data(client, "result_page", { jobId: job.jobId, offset: first.nextOffset,
+    limit: 5, sourceToken: first.sourceToken });
+  assert.equal(next.sourceToken, first.sourceToken);
+  assert.ok(next.text.length > 0);
+  db.prepare("UPDATE worktree_grants SET revoked_at=? WHERE session_id=? AND worktree_id=?")
+    .run(new Date().toISOString(), "session-a", done.worktreeId);
+  assert.equal((await client.call("result_page", { jobId: job.jobId, offset: next.nextOffset,
+    limit: 5, sourceToken: first.sourceToken })).isError, true);
+  db.close();
+});
+
+test("legacy empty output is unknown and a proven retained prefix stays partial", { timeout: 20_000 }, async (t) => {
+  const { repo, stateDir, connect, lifecycle, grant } = fixture(t);
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+  const db = new DatabaseSync(path.join(stateDir, "state.sqlite"));
+  const row = db.prepare("SELECT payload_json FROM jobs WHERE id=?").get(job.jobId);
+  const payload = JSON.parse(row.payload_json);
+  payload.threadId = "missing-thread";
+  payload.turnId = "missing-turn";
+  payload.result = { rawOutput: "", terminalStatus: "completed", outputCapture: null };
+  payload.resultTruncated = false;
+  db.prepare("UPDATE jobs SET payload_json=? WHERE id=?").run(JSON.stringify(payload), job.jobId);
+  const legacy = await data(client, "result_page", { jobId: job.jobId, offset: 0 });
+  assert.equal(legacy.output, "missing");
+  assert.equal(legacy.completeness, "unavailable");
+
+  payload.threadId = done.threadId;
+  payload.turnId = done.turnId;
+  payload.result.outputCapture = { source: "app-server-final-answer-item", threadId: done.threadId,
+    turnId: done.turnId, complete: true };
+  payload.resultTruncated = false;
+  db.prepare("UPDATE jobs SET payload_json=? WHERE id=?").run(JSON.stringify(payload), job.jobId);
+  const empty = await data(client, "result_page", { jobId: job.jobId, offset: 0 });
+  assert.equal(empty.output, "empty");
+  assert.equal(empty.completeness, "complete");
+  assert.equal(empty.text, "");
+
+  payload.threadId = "missing-thread";
+  payload.turnId = "missing-turn";
+  payload.result.rawOutput = "retained prefix";
+  payload.result.outputCapture = { source: "app-server-final-answer-item", threadId: "missing-thread",
+    turnId: "missing-turn", complete: true };
+  payload.resultTruncated = true;
+  db.prepare("UPDATE jobs SET payload_json=? WHERE id=?").run(JSON.stringify(payload), job.jobId);
+  const partial = await data(client, "result_page", { jobId: job.jobId, offset: 0 });
+  assert.equal(partial.output, "available");
+  assert.equal(partial.completeness, "partial");
+  assert.equal(partial.text, "retained prefix");
+  assert.ok(done.threadId);
+  db.close();
+});
+
+test("compact result preview preserves its historical limit without a broken surrogate", { timeout: 20_000 }, async (t) => {
+  const { repo, connect, lifecycle, grant } = fixture(t, "preview-surrogate");
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+  const result = await data(client, "result", { jobId: job.jobId });
+  assert.equal(result.modelOutput.length, 2_499);
+  assert.equal(result.modelOutput, "a".repeat(2_499));
+  assert.equal(result.truncated, true);
+  assert.ok(done.turnId);
 });
 
 test("structured selection is normalized, replayed exactly, and forwarded to native turns", { timeout: 25_000 }, async (t) => {

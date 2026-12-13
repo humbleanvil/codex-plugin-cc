@@ -22,6 +22,7 @@
  *   finalTurn: Turn | null,
  *   completed: boolean,
  *   finalAnswerSeen: boolean,
+ *   finalAnswer: string | null,
  *   pendingCollaborations: Set<string>,
  *   activeSubagentTurns: Set<string>,
  *   completionTimer: ReturnType<typeof setTimeout> | null,
@@ -55,6 +56,7 @@ const EXTERNAL_AGENT_IMPORT_COMPLETED = "externalAgentConfig/import/completed";
 const EXTERNAL_AGENT_IMPORT_TIMEOUT_MS = 2 * 60 * 1000;
 const NATIVE_TERMINAL_READ_TIMEOUT_MS = 5_000;
 const NATIVE_TERMINAL_RESULT_MAX_BYTES = 64 * 1024;
+const NATIVE_TERMINAL_READ_MAX_LINE_BYTES = 8 * 1024 * 1024;
 
 function requestWithTimeout(client, method, params, timeoutMs) {
   let timer;
@@ -341,6 +343,7 @@ function createTurnCaptureState(threadId, options = {}) {
     activeSubagentTurns: new Set(),
     completionTimer: null,
     lastAgentMessage: "",
+    finalAnswer: null,
     reviewText: "",
     reasoningSummary: [],
     error: null,
@@ -371,6 +374,14 @@ function completeTurn(state, turn = null, options = {}) {
     state.finalTurn = turn;
     if (!state.turnId) {
       state.turnId = turn.id;
+    }
+    if (turn.id === state.turnId && !state.finalAnswerSeen && Array.isArray(turn.items)) {
+      const finalItem = [...turn.items].reverse()
+        .find((item) => item?.type === "agentMessage" && item.phase === "final_answer" && typeof item.text === "string");
+      if (finalItem) {
+        state.finalAnswer = finalItem.text;
+        state.finalAnswerSeen = true;
+      }
     }
   } else if (!state.finalTurn) {
     state.finalTurn = {
@@ -448,14 +459,15 @@ function recordItem(state, item, lifecycle, threadId = null) {
       phase: item.phase ?? null,
       text: item.text ?? ""
     });
-    if (item.text) {
-      if (!threadId || threadId === state.threadId) {
-        state.lastAgentMessage = item.text;
-        if (lifecycle === "completed" && item.phase === "final_answer") {
-          state.finalAnswerSeen = true;
-          scheduleInferredCompletion(state);
-        }
+    if (!threadId || threadId === state.threadId) {
+      if (lifecycle === "completed" && item.phase === "final_answer" && typeof item.text === "string") {
+        state.finalAnswer = item.text;
+        state.finalAnswerSeen = true;
+        scheduleInferredCompletion(state);
       }
+      if (item.text) state.lastAgentMessage = item.text;
+    }
+    if (item.text) {
       if (lifecycle === "completed") {
         const sourceLabel = labelForThread(state, threadId);
         emitLogEvent(state.onProgress, {
@@ -1301,14 +1313,24 @@ export async function readNativeTerminalTurn(cwd, { threadId, turnId, env = proc
       const turn = matches[0];
       if (!["completed", "failed", "interrupted"].includes(turn.status)) return null;
 
-      const rawOutput = [...(turn.items ?? [])]
+      const itemsComplete = turn.itemsView === "full" && Array.isArray(turn.items);
+      const finalItem = [...(turn.items ?? [])]
         .reverse()
-        .find((item) => item?.type === "agentMessage" && item.phase === "final_answer")?.text ?? "";
+        .find((item) => item?.type === "agentMessage" && item.phase === "final_answer" && typeof item.text === "string");
+      const rawOutput = finalItem?.text ?? "";
       const outputBytes = Buffer.from(rawOutput, "utf8");
       const outputTruncated = outputBytes.byteLength > NATIVE_TERMINAL_RESULT_MAX_BYTES;
-      const boundedOutput = outputTruncated
-        ? outputBytes.subarray(0, NATIVE_TERMINAL_RESULT_MAX_BYTES).toString("utf8")
-        : rawOutput;
+      let boundedOutput = rawOutput;
+      if (outputTruncated) {
+        boundedOutput = "";
+        let bytes = 0;
+        for (const point of rawOutput) {
+          const pointBytes = Buffer.byteLength(point, "utf8");
+          if (bytes + pointBytes > NATIVE_TERMINAL_RESULT_MAX_BYTES) break;
+          boundedOutput += point;
+          bytes += pointBytes;
+        }
+      }
       return {
         threadId,
         turnId,
@@ -1318,7 +1340,8 @@ export async function readNativeTerminalTurn(cwd, { threadId, turnId, env = proc
           turnId,
           terminalStatus: turn.status,
           rawOutput: boundedOutput,
-          resultTruncated: outputTruncated
+          resultTruncated: outputTruncated,
+          outputProven: itemsComplete && Boolean(finalItem)
         },
         evidence: {
           method: "thread/read",
@@ -1329,7 +1352,8 @@ export async function readNativeTerminalTurn(cwd, { threadId, turnId, env = proc
           observedAt: new Date().toISOString()
         }
       };
-    }, { env, initializeTimeoutMs: NATIVE_TERMINAL_READ_TIMEOUT_MS });
+    }, { env, initializeTimeoutMs: NATIVE_TERMINAL_READ_TIMEOUT_MS,
+      maxLineBytes: NATIVE_TERMINAL_READ_MAX_LINE_BYTES });
   } catch {
     return null;
   }
@@ -1455,7 +1479,8 @@ export async function runAppServerTurn(cwd, options = {}) {
       status: buildResultStatus(turnState),
       threadId,
       turnId: turnState.turnId,
-      finalMessage: turnState.lastAgentMessage,
+      finalMessage: turnState.finalAnswer ?? turnState.lastAgentMessage,
+      finalOutputObserved: turnState.finalAnswer !== null,
       reasoningSummary: turnState.reasoningSummary,
       usage: turnState.usage,
       nativeSelection: threadSelection,

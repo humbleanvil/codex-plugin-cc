@@ -11,7 +11,6 @@ import fs from "node:fs";
 import net from "node:net";
 import process from "node:process";
 import { spawn } from "node:child_process";
-import readline from "node:readline";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
 import { terminateProcessTree } from "./process.mjs";
@@ -76,6 +75,9 @@ class AppServerClientBase {
     /** @type {AppServerNotificationHandler | null} */
     this.notificationHandler = null;
     this.lineBuffer = "";
+    this.lineBufferBytes = 0;
+    this.maxLineBytes = Number.isSafeInteger(options.maxLineBytes) && options.maxLineBytes > 0
+      ? options.maxLineBytes : Number.MAX_SAFE_INTEGER;
     this.transport = "unknown";
     /** @type {string | null} */
     this.brokerEpoch = null;
@@ -124,13 +126,25 @@ class AppServerClientBase {
   }
 
   handleChunk(chunk) {
-    this.lineBuffer += chunk;
-    let newlineIndex = this.lineBuffer.indexOf("\n");
-    while (newlineIndex !== -1) {
-      const line = this.lineBuffer.slice(0, newlineIndex);
-      this.lineBuffer = this.lineBuffer.slice(newlineIndex + 1);
+    let remaining = chunk;
+    while (remaining.length > 0) {
+      const newlineIndex = remaining.indexOf("\n");
+      const fragment = newlineIndex === -1 ? remaining : remaining.slice(0, newlineIndex);
+      const fragmentBytes = Buffer.byteLength(fragment, "utf8");
+      if (this.lineBufferBytes + fragmentBytes > this.maxLineBytes) {
+        this.handleExit(createProtocolError("Codex app-server JSONL line exceeded the configured byte limit."));
+        this.lineBuffer = "";
+        this.lineBufferBytes = 0;
+        return;
+      }
+      this.lineBuffer += fragment;
+      this.lineBufferBytes += fragmentBytes;
+      if (newlineIndex === -1) return;
+      const line = this.lineBuffer;
+      this.lineBuffer = "";
+      this.lineBufferBytes = 0;
       this.handleLine(line);
-      newlineIndex = this.lineBuffer.indexOf("\n");
+      remaining = remaining.slice(newlineIndex + 1);
     }
   }
 
@@ -236,10 +250,7 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.handleExit(detail);
     });
 
-    this.readline = readline.createInterface({ input: this.proc.stdout });
-    this.readline.on("line", (line) => {
-      this.handleLine(line);
-    });
+    this.proc.stdout.on("data", (chunk) => this.handleChunk(chunk));
 
     try {
       await withTimeout(this.request("initialize", {
@@ -260,10 +271,6 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     }
 
     this.closed = true;
-
-    if (this.readline) {
-      this.readline.close();
-    }
 
     if (this.proc && !this.proc.killed) {
       this.proc.stdin.end();
