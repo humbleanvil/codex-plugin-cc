@@ -225,8 +225,18 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       env: this.options.env ?? process.env,
       stdio: ["pipe", "pipe", "pipe"],
       shell: process.platform === "win32" ? (process.env.SHELL || true) : false,
+      detached: this.options.boundedOwnedProcess === true && process.platform !== "win32",
       windowsHide: true
     });
+    this.processClosed = false;
+    this.processClosePromise = new Promise((resolve) => {
+      this.proc.once("close", () => {
+        this.processClosed = true;
+        resolve();
+      });
+    });
+    /** @type {Promise<void> | null} */
+    this.closePromise = null;
 
     this.proc.stdout.setEncoding("utf8");
     this.proc.stderr.setEncoding("utf8");
@@ -265,6 +275,12 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
   }
 
   async close() {
+    if (this.options.boundedOwnedProcess === true) {
+      this.closePromise ??= this.closeOwnedProcess();
+      await this.closePromise;
+      return;
+    }
+
     if (this.closed) {
       await this.exitPromise;
       return;
@@ -294,6 +310,51 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     }
 
     await this.exitPromise;
+  }
+
+  async closeOwnedProcess() {
+    this.closed = true;
+    const proc = this.proc;
+    if (!proc) return;
+
+    try { proc.stdin.end(); } catch {}
+    if (await this.waitForProcessClose(150)) return;
+
+    this.signalOwnedProcess("SIGTERM");
+    if (await this.waitForProcessClose(250)) return;
+
+    this.signalOwnedProcess("SIGKILL");
+    if (!await this.waitForProcessClose(750)) {
+      throw new Error("Timed out disposing the exact native Codex app-server process tree.");
+    }
+  }
+
+  async waitForProcessClose(timeoutMs) {
+    if (this.processClosed) return true;
+    let timer;
+    return Promise.race([
+      this.processClosePromise.then(() => true),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); })
+    ]).finally(() => clearTimeout(timer));
+  }
+
+  signalOwnedProcess(signal) {
+    const pid = this.proc?.pid;
+    if (!Number.isInteger(pid) || this.processClosed) return;
+    if (process.platform === "win32") {
+      try { terminateProcessTree(pid, { timeoutMs: 750 }); } catch {}
+      if (this.proc.exitCode === null && this.proc.signalCode === null) {
+        try { this.proc.kill(signal); } catch {}
+      }
+      return;
+    }
+    try {
+      if (this.options.boundedOwnedProcess === true) process.kill(-pid, signal);
+      else this.proc.kill(signal);
+    } catch (error) {
+      if (error?.code === "ESRCH") return;
+      try { this.proc.kill(signal); } catch {}
+    }
   }
 
   sendMessage(message) {

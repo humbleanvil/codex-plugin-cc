@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
+import process from "node:process";
 import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -145,7 +146,8 @@ function fixture(t, behavior, isolatedNative = false) {
   });
   const fakeStateFile = path.join(binDir, "fake-codex-state.json");
   return { root, repo, other, unrelated, stateDir, lifecycle, connect, grant, shutdown, env, fakeStateFile,
-    nativeReadReachedFile: `${fakeStateFile}.native-read-reached`, releaseNativeReadFile: `${fakeStateFile}.release-native-read` };
+    nativeReadReachedFile: `${fakeStateFile}.native-read-reached`, releaseNativeReadFile: `${fakeStateFile}.release-native-read`,
+    stalledNativeReadPidFile: `${fakeStateFile}.stalled-native-read-pid` };
 }
 
 const start = (worktree, overrides = {}) => ({
@@ -395,6 +397,89 @@ test("native result recovery rejects a grant generation changed while thread/rea
     await pending.catch(() => {});
   }
 });
+
+test("stalled native result recovery is bounded and leaves the task receipt and bridge responsive", { timeout: 20_000 }, async (t) => {
+  const { repo, stateDir, connect, lifecycle, grant, fakeStateFile, stalledNativeReadPidFile } =
+    fixture(t, "stalled-native-read");
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+  assert.equal(done.status, "completed");
+  const beforeResult = await data(client, "result", { jobId: job.jobId });
+
+  const db = new DatabaseSync(path.join(stateDir, "state.sqlite"));
+  let dbOpen = true;
+  t.after(() => { if (dbOpen) db.close(); });
+  const row = db.prepare("SELECT payload_json FROM jobs WHERE id=?").get(job.jobId);
+  const payload = JSON.parse(row.payload_json);
+  payload.resultTruncated = true;
+  db.prepare("UPDATE jobs SET payload_json=? WHERE id=?").run(JSON.stringify(payload), job.jobId);
+  const before = db.prepare("SELECT status,payload_json,acknowledged_at FROM jobs WHERE id=?").get(job.jobId);
+
+  const startedAt = Date.now();
+  let pageSettled = false;
+  const pendingPage = client.call("result_page", { jobId: job.jobId, offset: 0, limit: 32 })
+    .then((response) => { pageSettled = true; return response; });
+  await waitForFile(stalledNativeReadPidFile);
+  const readerPid = Number(fs.readFileSync(stalledNativeReadPidFile, "utf8"));
+  assert.ok(Number.isInteger(readerPid) && readerPid > 0);
+  assert.equal(pageSettled, false, "native thread/read must be stalled while the bridge handles another request");
+
+  const listed = await data(client, "list", {});
+  assert.equal(pageSettled, false, "the bridge must serve list while native thread/read is still pending");
+  assert.ok(listed.jobs.some((entry) => entry.jobId === job.jobId && entry.status === "completed"));
+  const pageResponse = await pendingPage;
+  assert.equal(pageResponse.isError, undefined, JSON.stringify(pageResponse));
+  const page = pageResponse.structuredContent;
+  assert.equal(page.completeness, "partial");
+  assert.equal(page.text, beforeResult.modelOutput.slice(0, 32));
+  assert.ok(Date.now() - startedAt < 9_000, "exact native recovery must return within its request and teardown bounds");
+  assert.throws(() => process.kill(readerPid, 0), (error) => error?.code === "ESRCH",
+    "the exact owned native read process must be reaped");
+
+  const after = db.prepare("SELECT status,payload_json,acknowledged_at FROM jobs WHERE id=?").get(job.jobId);
+  assert.deepEqual(after, before);
+  const afterResult = await data(client, "result", { jobId: job.jobId });
+  assert.equal(afterResult.modelOutput, beforeResult.modelOutput);
+  assert.equal(afterResult.status, beforeResult.status);
+  db.close();
+  dbOpen = false;
+});
+
+for (const scenario of [
+  { behavior: "missing-turn-final-with-terminal-answer", expected: "Authoritative terminal answer.", complete: true },
+  { behavior: "exact-final-before-missing-turn-final", expected: "Exact notification answer.", complete: true },
+  { behavior: "wrong-turn-final-without-terminal-answer", expected: "", complete: false }
+]) {
+  test(`only exact terminal identity witnesses output for ${scenario.behavior}`, { timeout: 20_000 }, async (t) => {
+    const { repo, connect, lifecycle, grant } = fixture(t, scenario.behavior);
+    lifecycle("SessionStart");
+    grant();
+    const client = await connect();
+    const job = await data(client, "start", start(repo));
+    const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+    assert.equal(done.status, "completed");
+
+    const result = await data(client, "result", { jobId: job.jobId });
+    const page = await data(client, "result_page", { jobId: job.jobId, offset: 0, limit: 128 });
+    if (scenario.complete) {
+      assert.equal(result.outputCompleteness, "complete");
+      assert.equal(result.modelOutput, scenario.expected);
+      assert.equal(page.provenance, "retained-final-answer");
+      assert.equal(page.completeness, "complete");
+      assert.equal(page.text, scenario.expected);
+    } else {
+      assert.equal(result.outputCompleteness, "unknown");
+      assert.doesNotMatch(result.modelOutput, /Uncorrelated notification text/);
+      assert.equal(page.output, "missing");
+      assert.equal(page.completeness, "unavailable");
+      assert.equal(page.text, scenario.expected);
+    }
+    assert.doesNotMatch(page.text, /Uncorrelated notification text/);
+  });
+}
 
 test("legacy empty output is unknown and a proven retained prefix stays partial", { timeout: 20_000 }, async (t) => {
   const { repo, stateDir, connect, lifecycle, grant } = fixture(t);

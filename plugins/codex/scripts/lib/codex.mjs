@@ -375,7 +375,7 @@ function completeTurn(state, turn = null, options = {}) {
     if (!state.turnId) {
       state.turnId = turn.id;
     }
-    if (turn.id === state.turnId && !state.finalAnswerSeen && turn.itemsView === "full" && Array.isArray(turn.items)) {
+    if (turn.id === state.turnId && state.finalAnswer === null && turn.itemsView === "full" && Array.isArray(turn.items)) {
       const finalItem = [...turn.items].reverse()
         .find((item) => item?.type === "agentMessage" && item.phase === "final_answer" && typeof item.text === "string");
       if (finalItem) {
@@ -438,7 +438,7 @@ function belongsToTurn(state, message) {
   return trackedTurnId === null || messageTurnId === null || messageTurnId === trackedTurnId;
 }
 
-function recordItem(state, item, lifecycle, threadId = null) {
+function recordItem(state, item, lifecycle, threadId = null, turnId = null) {
   if (item.type === "collabAgentToolCall") {
     if (!threadId || threadId === state.threadId) {
       if (lifecycle === "started" || item.status === "inProgress") {
@@ -461,8 +461,10 @@ function recordItem(state, item, lifecycle, threadId = null) {
     });
     if (!threadId || threadId === state.threadId) {
       if (lifecycle === "completed" && item.phase === "final_answer" && typeof item.text === "string") {
-        state.finalAnswer = item.text;
         state.finalAnswerSeen = true;
+        if (threadId === state.threadId && typeof state.turnId === "string" && turnId === state.turnId) {
+          state.finalAnswer = item.text;
+        }
         scheduleInferredCompletion(state);
       }
       if (item.text) state.lastAgentMessage = item.text;
@@ -562,14 +564,14 @@ function applyTurnNotification(state, message) {
       }
       break;
     case "item/started":
-      recordItem(state, message.params.item, "started", message.params.threadId ?? null);
+      recordItem(state, message.params.item, "started", message.params.threadId ?? null, message.params.turnId ?? null);
       {
         const update = describeStartedItem(state, message.params.item);
         emitProgress(state.onProgress, update?.message, update?.phase ?? null);
       }
       break;
     case "item/completed":
-      recordItem(state, message.params.item, "completed", message.params.threadId ?? null);
+      recordItem(state, message.params.item, "completed", message.params.threadId ?? null, message.params.turnId ?? null);
       {
         const update = describeCompletedItem(state, message.params.item);
         emitProgress(state.onProgress, update?.message, update?.phase ?? null);
@@ -1353,6 +1355,7 @@ export async function readNativeTerminalTurn(cwd, { threadId, turnId, env = proc
         }
       };
     }, { env, initializeTimeoutMs: NATIVE_TERMINAL_READ_TIMEOUT_MS,
+      boundedOwnedProcess: true,
       maxLineBytes: NATIVE_TERMINAL_READ_MAX_LINE_BYTES });
   } catch {
     return null;

@@ -438,6 +438,12 @@ rl.on("line", (line) => {
       case "thread/read": {
         const thread = ensureThread(state, message.params.threadId);
         const result = buildThread(thread);
+        if (BEHAVIOR === "stalled-native-read" && message.params.includeTurns === true) {
+          fs.writeFileSync(STATE_PATH + ".stalled-native-read-pid", String(process.pid));
+          process.on("SIGTERM", () => {});
+          setInterval(() => {}, 1000);
+          break;
+        }
         result.turns = message.params.includeTurns
           ? BEHAVIOR === "storage-limited-unicode" ? [] : (thread.turns ?? []).map((turn) => BEHAVIOR === "terminal-no-items" ? {
             id: turn.id, status: turn.status, items: [], itemsView: "notLoaded", error: turn.error
@@ -700,6 +706,45 @@ rl.on("line", (line) => {
           } else {
             setTimeout(() => process.exit(0), 100);
           }
+          break;
+        }
+
+        if (["missing-turn-final-with-terminal-answer", "wrong-turn-final-without-terminal-answer",
+          "exact-final-before-missing-turn-final"].includes(BEHAVIOR)) {
+          const wrongTurnId = turnId + "_uncorrelated";
+          const terminalItems = ["missing-turn-final-with-terminal-answer", "exact-final-before-missing-turn-final"].includes(BEHAVIOR)
+            ? [{ type: "agentMessage", id: "msg_terminal_" + turnId, text: "Authoritative terminal answer.", phase: "final_answer" }]
+            : [];
+          const terminalTurn = { ...buildTurn(turnId, "completed"), items: terminalItems, itemsView: "full" };
+          recordTurn(state, thread.id, turnId, "completed", terminalItems);
+          saveState(state);
+          if (BEHAVIOR === "wrong-turn-final-without-terminal-answer") {
+            send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(wrongTurnId) } });
+            send({ method: "item/completed", params: {
+              threadId: thread.id, turnId: wrongTurnId,
+              item: { type: "agentMessage", id: "msg_unmatched_" + turnId,
+                text: "Uncorrelated notification text.", phase: "final_answer" }
+            } });
+            send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          } else if (BEHAVIOR === "exact-final-before-missing-turn-final") {
+            send({ method: "item/completed", params: {
+              threadId: thread.id, turnId,
+              item: { type: "agentMessage", id: "msg_exact_" + turnId,
+                text: "Exact notification answer.", phase: "final_answer" }
+            } });
+            send({ method: "item/completed", params: {
+              threadId: thread.id,
+              item: { type: "agentMessage", id: "msg_unmatched_" + turnId,
+                text: "Uncorrelated notification text.", phase: "final_answer" }
+            } });
+          } else {
+            send({ method: "item/completed", params: {
+              threadId: thread.id,
+              item: { type: "agentMessage", id: "msg_unmatched_" + turnId,
+                text: "Uncorrelated notification text.", phase: "final_answer" }
+            } });
+          }
+          send({ method: "turn/completed", params: { threadId: thread.id, turn: terminalTurn } });
           break;
         }
 
