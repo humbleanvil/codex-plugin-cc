@@ -168,10 +168,25 @@ function compact(job) {
   };
 }
 
-function verifiedOutputCapture(job) {
+function outputWitness(job) {
   const capture = job.result?.outputCapture;
-  return Boolean(capture?.complete === true && capture.source === "app-server-final-answer-item" &&
-    capture.threadId === job.threadId && capture.turnId === job.turnId);
+  if (typeof job.threadId === "string" && job.threadId && typeof job.turnId === "string" && job.turnId &&
+      capture?.complete === true && capture.source === "app-server-final-answer-item" &&
+      capture.threadId === job.threadId && capture.turnId === job.turnId && typeof job.result?.rawOutput === "string") {
+    return { source: "retained-final-answer", terminalStatus: job.result?.terminalStatus ?? null };
+  }
+  const evidence = job.settlement?.evidence;
+  if (job.settlement?.disposition === "native-terminal" && job.result?.outputProven === true &&
+      typeof job.result?.rawOutput === "string" &&
+      typeof job.threadId === "string" && job.threadId && typeof job.turnId === "string" && job.turnId &&
+      job.result?.threadId === job.threadId && job.result?.turnId === job.turnId &&
+      evidence?.method === "thread/read" && evidence.threadId === job.threadId && evidence.turnId === job.turnId &&
+      evidence.workspace === job.workspaceRoot && evidence.terminalStatus === job.result?.terminalStatus &&
+      evidence.terminalStatus === job.status &&
+      typeof evidence.observedAt === "string" && Number.isFinite(Date.parse(evidence.observedAt))) {
+    return { source: "settled-native-terminal", terminalStatus: evidence.terminalStatus };
+  }
+  return null;
 }
 
 function resultView(job) {
@@ -192,7 +207,7 @@ function resultView(job) {
     ...(job.status === "failed" ? { error: "Codex execution failed. Inspect the job log for details." } : {}),
     modelOutput: preview,
     truncated: Boolean(job.resultTruncated || job.result?.resultTruncated || job.result?.outputTruncated || raw.length > 2500),
-    outputCompleteness: verifiedOutputCapture(job) && !job.resultTruncated &&
+    outputCompleteness: outputWitness(job) && !job.resultTruncated &&
       !job.result?.resultTruncated && !job.result?.outputTruncated ? "complete" : "unknown",
     unresolved: ["verification claims require independent review"]
   };
@@ -220,9 +235,11 @@ async function resultPage(job, offset, limit = 2048, requestedSourceToken = null
     throw new InputError("The result's original worktree grant is no longer active.");
   }
   let raw = typeof job.result?.rawOutput === "string" ? job.result.rawOutput : null;
-  let verified = verifiedOutputCapture(job);
-  let origin = verified ? "retained-final-answer" : "legacy-unverified";
+  const witness = outputWitness(job);
+  let verified = Boolean(witness);
+  let origin = witness?.source ?? "legacy-unverified";
   let nativeStatus = job.result?.terminalStatus ?? null;
+  let statusProvenance = witness ? "retained-terminal-result" : "unknown";
   let complete = verified && !job.resultTruncated && !job.result?.resultTruncated && !job.result?.outputTruncated;
   if (!complete) {
     const identity = { ...job };
@@ -239,11 +256,20 @@ async function resultPage(job, offset, limit = 2048, requestedSourceToken = null
     if (native?.threadId === identity.threadId && native.turnId === identity.turnId &&
         native.evidence?.workspace === identity.workspaceRoot && native.result?.threadId === identity.threadId &&
         native.result?.turnId === identity.turnId && native.terminalStatus === expectedNativeStatus) {
-      raw = native.result.outputProven ? native.result.rawOutput : null;
-      verified = native.result.outputProven === true;
-      complete = verified && native.result.resultTruncated !== true;
       nativeStatus = native.terminalStatus;
-      origin = "exact-native-terminal-turn";
+      statusProvenance = "exact-native-terminal-turn";
+      if (native.result.outputProven === true) {
+        const nativeOutput = typeof native.result.rawOutput === "string" ? native.result.rawOutput : "";
+        const nativeComplete = native.result.resultTruncated !== true;
+        const retainedPoints = Array.from(raw ?? "");
+        const nativePoints = Array.from(nativeOutput);
+        if (nativeComplete || !verified || nativePoints.length >= retainedPoints.length) {
+          raw = nativeOutput;
+          verified = true;
+          complete = nativeComplete;
+          origin = "exact-native-terminal-turn";
+        }
+      }
     }
   }
   if (!verified) raw = null;
@@ -264,10 +290,10 @@ async function resultPage(job, offset, limit = 2048, requestedSourceToken = null
     offset, nextOffset, total: points.length, eof: nextOffset === points.length,
     output: !verified ? "missing" : points.length === 0 ? "empty" : "available",
     completeness: !verified ? "unavailable" : complete ? "complete" : "partial",
-    provenance: origin, sourceToken, text,
+    provenance: origin, statusProvenance, sourceToken, text,
     nativeEvidence: {
       identity: { threadId: job.threadId ?? null, turnId: job.turnId ?? null },
-      status: { value: nativeStatus, provenance: nativeStatus ? origin : "unknown" },
+      status: { value: nativeStatus, provenance: nativeStatus ? statusProvenance : "unknown" },
       model: { value: null, provenance: "unknown; supported protocol has no per-turn model field" },
       effort: { value: null, provenance: "unknown; supported protocol has no per-turn effort field" },
       sandbox: { value: null, provenance: "unknown; no exact terminal-turn sandbox evidence" },

@@ -367,6 +367,76 @@ test("legacy empty output is unknown and a proven retained prefix stays partial"
   db.close();
 });
 
+test("storage-limited final output keeps a UTF-8-safe witnessed prefix without a marker", { timeout: 30_000 }, async (t) => {
+  const { repo, connect, lifecycle, grant } = fixture(t, "storage-limited-unicode");
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 15_000 });
+  assert.equal(done.status, "completed");
+  const first = await data(client, "result_page", { jobId: job.jobId, offset: 0, limit: 4096 });
+  assert.equal(first.provenance, "retained-final-answer");
+  assert.equal(first.completeness, "partial");
+  assert.equal(first.output, "available");
+  assert.equal(first.total, 98_302);
+  assert.equal(first.text, "a".repeat(4096));
+  assert.doesNotMatch(first.text, /\uFFFD|\[output truncated\]/);
+  const last = await data(client, "result_page", { jobId: job.jobId, offset: first.total - 10,
+    limit: 10, sourceToken: first.sourceToken });
+  assert.equal(last.text, "a".repeat(10));
+  assert.equal(last.eof, true);
+  assert.equal(last.sourceToken, first.sourceToken);
+});
+
+test("shorter partial native recovery does not replace a longer retained answer prefix", { timeout: 30_000 }, async (t) => {
+  const { repo, connect, lifecycle, grant } = fixture(t, "storage-limited-native-shorter");
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 15_000 });
+  assert.equal(done.status, "completed");
+  const first = await data(client, "result_page", { jobId: job.jobId, offset: 0, limit: 4096 });
+  assert.equal(first.provenance, "retained-final-answer");
+  assert.equal(first.completeness, "partial");
+  assert.equal(first.total, 98_302);
+  assert.equal(first.text, "a".repeat(4096));
+  assert.equal(first.nativeEvidence.status.provenance, "exact-native-terminal-turn");
+  const last = await data(client, "result_page", { jobId: job.jobId, offset: first.total - 10,
+    limit: 10, sourceToken: first.sourceToken });
+  assert.equal(last.text, "a".repeat(10));
+  assert.equal(last.eof, true);
+  assert.equal(last.sourceToken, first.sourceToken);
+});
+
+test("status-only exact native recovery preserves the witnessed retained prefix", { timeout: 20_000 }, async (t) => {
+  const { repo, fakeStateFile, stateDir, connect, lifecycle, grant } = fixture(t);
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+  const nativeState = JSON.parse(fs.readFileSync(fakeStateFile, "utf8"));
+  const turn = nativeState.threads.flatMap((thread) => thread.turns ?? []).find((item) => item.id === done.turnId);
+  assert.ok(turn);
+  turn.itemsView = "notLoaded";
+  fs.writeFileSync(fakeStateFile, JSON.stringify(nativeState));
+  const db = new DatabaseSync(path.join(stateDir, "state.sqlite"));
+  const row = db.prepare("SELECT payload_json FROM jobs WHERE id=?").get(job.jobId);
+  const payload = JSON.parse(row.payload_json);
+  payload.resultTruncated = true;
+  db.prepare("UPDATE jobs SET payload_json=? WHERE id=?").run(JSON.stringify(payload), job.jobId);
+  const page = await data(client, "result_page", { jobId: job.jobId, offset: 0, limit: 4096 });
+  assert.equal(page.provenance, "retained-final-answer");
+  assert.equal(page.completeness, "partial");
+  assert.equal(page.output, "available");
+  assert.equal(page.statusProvenance, "exact-native-terminal-turn");
+  assert.equal(page.nativeEvidence.status.value, "completed");
+  assert.match(page.text, /Handled the requested task/);
+  db.close();
+});
+
 test("compact result preview preserves its historical limit without a broken surrogate", { timeout: 20_000 }, async (t) => {
   const { repo, connect, lifecycle, grant } = fixture(t, "preview-surrogate");
   lifecycle("SessionStart");
@@ -865,7 +935,7 @@ test("log append failure preserves the tracked native terminal receipt", (t) => 
 
 for (const stage of ["native-start", "native-completion"]) {
   test(`reconcile exact terminal outcome after worker exits at ${stage}`, { timeout: 20_000 }, async (t) => {
-    const { repo, env, connect, lifecycle, grant } = fixture(t, stage === "native-start" ? "interruptible-slow-task" : undefined);
+    const { repo, env, fakeStateFile, connect, lifecycle, grant } = fixture(t, stage === "native-start" ? "interruptible-slow-task" : undefined);
     lifecycle("SessionStart");
     grant();
     const jobId = `crash-${stage}`;
@@ -904,5 +974,12 @@ for (const stage of ["native-start", "native-completion"]) {
     assert.equal(observed.turnId, unknown.turnId);
     assert.equal(observed.disposition, "native-terminal");
     assert.match((await data(client, "result", { jobId })).modelOutput, /Handled the requested task/);
+    const nativeState = JSON.parse(fs.readFileSync(fakeStateFile, "utf8"));
+    nativeState.threads = [];
+    fs.writeFileSync(fakeStateFile, JSON.stringify(nativeState));
+    const page = await data(client, "result_page", { jobId, offset: 0, limit: 4096 });
+    assert.equal(page.provenance, "settled-native-terminal");
+    assert.equal(page.completeness, "complete");
+    assert.match(page.text, /Handled the requested task/);
   });
 }

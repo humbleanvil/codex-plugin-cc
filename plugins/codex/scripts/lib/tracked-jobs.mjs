@@ -164,11 +164,28 @@ function boundedText(value, byteLimit, marker = "\n[output truncated]\n") {
   return { value: Buffer.concat([bytes.subarray(0, previewBytes), markerBytes.subarray(0, byteLimit - previewBytes)]).toString("utf8"), truncated: true };
 }
 
-function shrinkJsonStrings(value, maxStringBytes) {
-  if (typeof value === "string") return boundedText(value, maxStringBytes).value;
+function boundedPrefix(value, byteLimit) {
+  const text = String(value ?? "");
+  if (Buffer.byteLength(text, "utf8") <= byteLimit) return { value: text, truncated: false };
+  let valuePrefix = "";
+  let bytes = 0;
+  for (const point of text) {
+    const pointBytes = Buffer.byteLength(point, "utf8");
+    if (bytes + pointBytes > byteLimit) break;
+    valuePrefix += point;
+    bytes += pointBytes;
+  }
+  return { value: valuePrefix, truncated: true };
+}
+
+function shrinkJsonStrings(value, maxStringBytes, key = null) {
+  if (typeof value === "string") return key === "rawOutput"
+    ? boundedPrefix(value, maxStringBytes).value
+    : boundedText(value, maxStringBytes).value;
   if (Array.isArray(value)) return value.map((item) => shrinkJsonStrings(item, maxStringBytes));
   if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, shrinkJsonStrings(item, maxStringBytes)]));
+    return Object.fromEntries(Object.entries(value).map(([itemKey, item]) =>
+      [itemKey, shrinkJsonStrings(item, maxStringBytes, itemKey)]));
   }
   return value;
 }
@@ -186,10 +203,14 @@ function compactPayloadFallback(value, byteLimit) {
   for (const key of ["rawOutput", "summary"]) {
     const field = value && typeof value === "object" && !Array.isArray(value) ? value[key] : null;
     if (typeof field !== "string") continue;
-    let preview = boundedText(field, key === "rawOutput" ? 2 * 1024 : 512, "").value;
+    let preview = key === "rawOutput"
+      ? boundedPrefix(field, 2 * 1024).value
+      : boundedText(field, 512, "").value;
     truncated[key] = preview;
     while (size() > byteLimit && preview.length > 0) {
-      preview = preview.slice(0, Math.floor(preview.length / 2));
+      preview = key === "rawOutput"
+        ? Array.from(preview).slice(0, Math.floor(Array.from(preview).length / 2)).join("")
+        : preview.slice(0, Math.floor(preview.length / 2));
       truncated[key] = preview;
     }
     if (size() > byteLimit) delete truncated[key];

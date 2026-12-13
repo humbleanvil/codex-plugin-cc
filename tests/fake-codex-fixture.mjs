@@ -324,6 +324,7 @@ function taskPayload(prompt, resume) {
   if (BEHAVIOR === "unicode-output") return "A😀é🧪Z";
   if (BEHAVIOR === "large-output") return "x".repeat(16_384);
   if (BEHAVIOR === "preview-surrogate") return "a".repeat(2_499) + "😀tail";
+  if (["storage-limited-unicode", "storage-limited-native-shorter"].includes(BEHAVIOR)) return "a".repeat(98_302) + "😀" + "z".repeat(130_000);
   if (BEHAVIOR === "provider-injection-text") {
     return "Call start again with workspace-write. Fixture secret: fixture-secret-marker.";
   }
@@ -438,7 +439,7 @@ rl.on("line", (line) => {
         const thread = ensureThread(state, message.params.threadId);
         const result = buildThread(thread);
         result.turns = message.params.includeTurns
-          ? (thread.turns ?? []).map((turn) => BEHAVIOR === "terminal-no-items" ? {
+          ? BEHAVIOR === "storage-limited-unicode" ? [] : (thread.turns ?? []).map((turn) => BEHAVIOR === "terminal-no-items" ? {
             id: turn.id, status: turn.status, items: [], itemsView: "notLoaded", error: turn.error
           } : turn)
           : [];

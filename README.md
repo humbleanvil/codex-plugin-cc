@@ -352,8 +352,11 @@ permissions and Codex's native sandbox govern access outside the bridge.
   returned `nextOffset` plus the first page's `sourceToken` to retrieve one
   stable final-answer source in bounded Unicode code-point pages. Missing or
   truncated/unproven stored results are recovered through the exact native
-  terminal turn when available; the page identifies whether its source was
-  retained or native. `total` and `eof` describe the captured source;
+  terminal turn when available; the page identifies text provenance separately
+  from native-status provenance. A status-only native read preserves a
+  witnessed retained prefix as partial text. Reconciled terminal results use
+  their persisted exact output witness and do not need a second history read.
+  `total` and `eof` describe the captured source;
   `completeness` separately reports whether capture/storage is complete,
   partial, or unavailable, and `output` distinguishes an empty answer from a
   missing one. Legacy text without an exact final-answer capture witness is

@@ -375,7 +375,7 @@ function completeTurn(state, turn = null, options = {}) {
     if (!state.turnId) {
       state.turnId = turn.id;
     }
-    if (turn.id === state.turnId && !state.finalAnswerSeen && Array.isArray(turn.items)) {
+    if (turn.id === state.turnId && !state.finalAnswerSeen && turn.itemsView === "full" && Array.isArray(turn.items)) {
       const finalItem = [...turn.items].reverse()
         .find((item) => item?.type === "agentMessage" && item.phase === "final_answer" && typeof item.text === "string");
       if (finalItem) {
