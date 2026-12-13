@@ -110,46 +110,21 @@ function summarizeJsonConfig(config, kind) {
 }
 
 function summarizeCodexConfig(text) {
-  const bridgeEntries = [];
-  let section = null;
+  if (text.replace(/\r\n/g, "").includes("\r")) return null;
   let model = null;
   let effort = null;
   const seenFields = new Set();
-  const seenTables = new Set();
   for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const table = trimmed.match(/^\[\s*([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)\s*\]\s*(?:#.*)?$/);
-    if (table) {
-      section = table[1];
-      const mcp = section.match(/^mcp_servers\.([A-Za-z0-9_-]+)$/i);
-      if (section !== "mcp_servers" && !mcp) return null;
-      if (seenTables.has(section)) return null;
-      seenTables.add(section);
-      if (mcp && /^(bridge|codex(?:-bridge)?)$/i.test(mcp[1])) bridgeEntries.push(mcp[1]);
-      continue;
-    }
-    if (trimmed.startsWith("[")) return null;
-    const assignment = trimmed.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
+    if (/^[ \t]*$/.test(line) || /^[ \t]*#[\x20-\x7e\t]*$/.test(line)) continue;
+    const assignment = line.match(/^[ \t]*(model|model_reasoning_effort)[ \t]*=[ \t]*"([A-Za-z0-9._:-]{1,128})"[ \t]*$/);
     if (!assignment) return null;
     const [, key, value] = assignment;
-    if (section === null && (key === "model" || key === "model_reasoning_effort")) {
-      if (seenFields.has(key)) return null;
-      seenFields.add(key);
-      const scalar = value.match(/^(?:"([A-Za-z0-9._:-]{1,128})"|'([A-Za-z0-9._:-]{1,128})')(?:\s+#.*)?$/);
-      if (!scalar) return null;
-      const configured = scalar[1] ?? scalar[2];
-      if (key === "model") model = configured;
-      else effort = configured;
-      continue;
-    }
-    if (!isSimpleTomlScalar(value)) return null;
+    if (seenFields.has(key)) return null;
+    seenFields.add(key);
+    if (key === "model") model = value;
+    else effort = value;
   }
-  return { bridgeEntries, configuredModel: model, configuredEffort: effort };
-}
-
-function isSimpleTomlScalar(value) {
-  return /^(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|true|false|-?[0-9]+(?:\.[0-9]+)?)(?:\s+#.*)?$/.test(value);
+  return { configuredModel: model, configuredEffort: effort };
 }
 
 function versionCompatibility(observed, expected) {
@@ -266,6 +241,7 @@ export function buildReadOnlySetupDiagnostic(cwd, env = process.env) {
   if (sessionIdentity.status === "mismatch") actions.push("Align `CLAUDE_CODE_SESSION_ID` and `CODEX_COMPANION_SESSION_ID` or remove the stale value before using session-scoped bridge commands; the diagnostic does not print either ID.");
   if (modelSelection.effective === "unknown") actions.push("Treat effective Codex model, permissions and merged configuration as UNKNOWN; the diagnostic does not start App Server or read user configuration.");
   if (modelSelection.compatibility.startsWith("unsupported")) actions.push("Select a model and effort listed in the packaged catalog or obtain a separately reviewed profile update; no value is substituted.");
+  if (codexConfig?.status === "unsupported") actions.push("Review the complete `.codex/config.toml` against the Codex configuration reference in a separately supervised host check; this diagnostic recognizes only unique top-level literal model and effort strings and treats all other TOML as UNKNOWN.");
   if (projectFiles.some((entry) => entry.status === "unsupported" || entry.status === "unknown")) actions.push("Review unsupported project metadata manually; report output intentionally omits file contents and parser errors.");
 
   return {
@@ -302,7 +278,7 @@ export function buildReadOnlySetupDiagnostic(cwd, env = process.env) {
         pluginDeclarations: entry.pluginEntries?.length ?? (entry.status === "missing" ? 0 : null),
         marketplaceDeclarations: entry.marketplaceEntries?.length ?? (entry.status === "missing" ? 0 : null),
         claudeBridgeDeclarations: entry.kind === "codex-toml" ? 0 : entry.bridgeEntries?.length ?? (entry.status === "missing" ? 0 : null),
-        codexBridgeDeclarations: entry.kind === "codex-toml" ? entry.bridgeEntries?.length ?? (entry.status === "missing" ? 0 : null) : 0
+        codexBridgeDeclarations: 0
       })),
       declarationScope: "per-file-configured-facts-not-effective-registrations",
       modelSelection,

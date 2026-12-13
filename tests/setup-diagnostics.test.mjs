@@ -104,18 +104,11 @@ test("read-only setup diagnostic identifies project conflicts and incompatible c
   fs.writeFileSync(settingsPath, JSON.stringify({
     enabledPlugins: { "codex@openai-codex": true, "codex@other-marketplace": true },
     extraKnownMarketplaces: { "openai-codex": {}, "codex-mirror": {} },
-    apiKey: "SECRET_DIAGNOSTIC_TOKEN"
+    apiKey: "SECRET_DIAGNOSTIC_TOKEN sk-live-PRIVATESECRET"
   }, null, 2));
   fs.writeFileSync(path.join(fixture.root, ".mcp.json"), JSON.stringify({ mcpServers: { bridge: { command: "hidden-value" } } }));
   fs.mkdirSync(path.join(fixture.root, ".codex"), { recursive: true });
-  fs.writeFileSync(path.join(fixture.root, ".codex", "config.toml"), [
-    'model = "constructor"',
-    'api_key = "sk-live-PRIVATESECRET"',
-    'model_reasoning_effort = "high"',
-    "[mcp_servers.bridge]",
-    'command = "hidden-value"',
-    ""
-  ].join("\n"));
+  fs.writeFileSync(path.join(fixture.root, ".codex", "config.toml"), 'model = "constructor"\n');
   const before = [settingsPath, path.join(fixture.root, ".mcp.json"), path.join(fixture.root, ".codex", "config.toml")]
     .map((file) => fs.readFileSync(file));
 
@@ -132,10 +125,11 @@ test("read-only setup diagnostic identifies project conflicts and incompatible c
   const claudeSettings = report.projectMetadata.sources.find((source) => source.id === "claude-settings");
   const claudeMcp = report.projectMetadata.sources.find((source) => source.id === "mcp-servers");
   const codexConfig = report.projectMetadata.sources.find((source) => source.id === "codex-config");
+  assert.equal(codexConfig.status, "observed");
   assert.equal(claudeSettings.pluginDeclarations, 2);
   assert.equal(claudeSettings.marketplaceDeclarations, 2);
   assert.equal(claudeMcp.claudeBridgeDeclarations, 1);
-  assert.equal(codexConfig.codexBridgeDeclarations, 1);
+  assert.equal(codexConfig.codexBridgeDeclarations, 0);
   assert.equal(report.projectMetadata.modelSelection.effective, "unknown");
   assert.equal(result.stdout.includes("SECRET_DIAGNOSTIC_TOKEN"), false);
   assert.equal(result.stdout.includes("PRIVATESECRET"), false);
@@ -178,7 +172,7 @@ test("Codex TOML diagnostic only interprets supported top-level scalar syntax", 
   const supported = makeDiagnosticFixture();
   cleanupFixture(t, supported);
   fs.mkdirSync(path.join(supported.root, ".codex"), { recursive: true });
-  fs.writeFileSync(path.join(supported.root, ".codex", "config.toml"), 'model = "gpt-6.2-sol"\nmodel_reasoning_effort = "high"\n');
+  fs.writeFileSync(path.join(supported.root, ".codex", "config.toml"), '# only this exact top-level subset is interpreted\n\nmodel = "gpt-6.2-sol"\nmodel_reasoning_effort = "high"\n');
   const supportedResult = runDiagnostic(supported);
   assert.equal(supportedResult.status, 0, supportedResult.stderr);
   const supportedReport = JSON.parse(supportedResult.stdout);
@@ -190,7 +184,13 @@ test("Codex TOML diagnostic only interprets supported top-level scalar syntax", 
   const unsupportedConfigs = [
     '[profiles."unused"]\nmodel = "gpt-99-unused"\n',
     'model = """gpt-99-unused\n"""\n',
-    'model = "gpt-99-unused"\nthis is malformed\n'
+    'model = "gpt-99-unused"\nthis is malformed\n',
+    'model = "gpt-99-unused"\nx = 01\n',
+    'x = "first"\nx = "second"\n',
+    'model = "gpt-99-unused"\nmodel = "gpt-6.2-sol"\n',
+    'x = "\\q"\n',
+    'model = "gpt-99-unused"\r',
+    '[mcp_servers.bridge]\ncommand = "codex"\n'
   ];
   for (const [index, toml] of unsupportedConfigs.entries()) {
     const fixture = makeDiagnosticFixture();
@@ -205,6 +205,7 @@ test("Codex TOML diagnostic only interprets supported top-level scalar syntax", 
     assert.equal(report.projectMetadata.modelSelection.compatibility, "unknown", `fixture ${index}`);
     assert.equal(report.status, "incomplete", `fixture ${index}`);
     assert.equal(report.conflicts.includes("project-model-selection-incompatible"), false, `fixture ${index}`);
+    assert.ok(report.nextSteps.some((step) => /separately supervised host check/i.test(step)), `fixture ${index}`);
   }
 });
 

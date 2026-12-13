@@ -331,7 +331,12 @@ without opening bridge state or starting a runtime. Project settings are scoped
 inputs; the diagnostic does not claim the merged host settings. See Claude
 Code's [settings and sources](https://code.claude.com/docs/en/settings) for
 host-owned configuration behavior and the limitations above for registration
-checks.
+checks. For `.codex/config.toml`, it recognizes only unique top-level literal
+`model` and `model_reasoning_effort` string assignments, plus blank and comment
+lines. Any other TOML syntax is reported as unsupported and leaves model and
+effective configuration `UNKNOWN`. Review the complete file against the Codex
+configuration reference in a separately supervised host check; setup does not
+launch Codex or interpret unsupported TOML.
 
 #### Enabling review gate
 
