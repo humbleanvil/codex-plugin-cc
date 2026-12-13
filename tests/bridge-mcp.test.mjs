@@ -143,7 +143,9 @@ function fixture(t, behavior, isolatedNative = false) {
     for (const cwd of [repo, other, unrelated]) if (fs.existsSync(cwd)) shutdown(cwd);
     fs.rmSync(root, { force: true, recursive: true, maxRetries: 3, retryDelay: 100 });
   });
-  return { root, repo, other, unrelated, stateDir, lifecycle, connect, grant, shutdown, env, fakeStateFile: path.join(binDir, "fake-codex-state.json") };
+  const fakeStateFile = path.join(binDir, "fake-codex-state.json");
+  return { root, repo, other, unrelated, stateDir, lifecycle, connect, grant, shutdown, env, fakeStateFile,
+    nativeReadReachedFile: `${fakeStateFile}.native-read-reached`, releaseNativeReadFile: `${fakeStateFile}.release-native-read` };
 }
 
 const start = (worktree, overrides = {}) => ({
@@ -173,6 +175,33 @@ async function data(client, name, args) {
   const result = await client.call(name, args);
   assert.equal(result.isError, undefined, JSON.stringify(result));
   return result.structuredContent;
+}
+
+function waitForFile(filePath, timeoutMs = 10_000) {
+  if (fs.existsSync(filePath)) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let timer;
+    const watcher = fs.watch(path.dirname(filePath), (_event, filename) => {
+      if (filename?.toString() !== path.basename(filePath) || !fs.existsSync(filePath)) return;
+      clearTimeout(timer);
+      watcher.close();
+      resolve();
+    });
+    watcher.once("error", (error) => {
+      clearTimeout(timer);
+      watcher.close();
+      reject(error);
+    });
+    timer = setTimeout(() => {
+      watcher.close();
+      reject(new Error(`Timed out waiting for fixture barrier: ${filePath}`));
+    }, timeoutMs);
+    if (fs.existsSync(filePath)) {
+      clearTimeout(timer);
+      watcher.close();
+      resolve();
+    }
+  });
 }
 
 test("structured delegation survives a lost client reply, compaction and exact resume", { timeout: 25_000 }, async (t) => {
@@ -320,6 +349,51 @@ test("result pages recover exact native output, pin page source, and reject revo
   assert.equal((await client.call("result_page", { jobId: job.jobId, offset: next.nextOffset,
     limit: 5, sourceToken: first.sourceToken })).isError, true);
   db.close();
+});
+
+test("native result recovery rejects a grant generation changed while thread/read is pending", { timeout: 30_000 }, async (t) => {
+  const { repo, stateDir, connect, lifecycle, grant, fakeStateFile, nativeReadReachedFile, releaseNativeReadFile } =
+    fixture(t, "blocked-native-read");
+  lifecycle("SessionStart");
+  const originalGrant = grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+  const db = new DatabaseSync(path.join(stateDir, "state.sqlite"));
+  let dbOpen = true;
+  const row = db.prepare("SELECT payload_json FROM jobs WHERE id=?").get(job.jobId);
+  const payload = JSON.parse(row.payload_json);
+  payload.result.outputCapture = null;
+  payload.resultTruncated = true;
+  db.prepare("UPDATE jobs SET payload_json=? WHERE id=?").run(JSON.stringify(payload), job.jobId);
+
+  let settled = false;
+  const pending = client.call("result_page", { jobId: job.jobId, offset: 0, limit: 32 })
+    .then((response) => { settled = true; return response; });
+  try {
+    await waitForFile(nativeReadReachedFile);
+    assert.ok(fs.readFileSync(nativeReadReachedFile, "utf8"));
+    assert.equal(settled, false, "result_page must still be awaiting the exact native read");
+
+    db.prepare("UPDATE worktree_grants SET revoked_at=? WHERE session_id=? AND worktree_id=?")
+      .run(new Date().toISOString(), "session-a", done.worktreeId);
+    db.close();
+    dbOpen = false;
+    const renewedGrant = grant();
+    assert.equal(renewedGrant.worktreeId, done.worktreeId);
+    assert.equal(renewedGrant.grant.sessionId, "session-a");
+    assert.equal(renewedGrant.grant.generation, originalGrant.grant.generation + 1);
+    fs.writeFileSync(releaseNativeReadFile, "release\n");
+
+    const response = await pending;
+    assert.equal(response.isError, true);
+    assert.equal(response.structuredContent, undefined);
+    assert.doesNotMatch(JSON.stringify(response), /Handled the requested task/);
+  } finally {
+    if (dbOpen) db.close();
+    fs.writeFileSync(releaseNativeReadFile, "release\n");
+    await pending.catch(() => {});
+  }
 });
 
 test("legacy empty output is unknown and a proven retained prefix stays partial", { timeout: 20_000 }, async (t) => {

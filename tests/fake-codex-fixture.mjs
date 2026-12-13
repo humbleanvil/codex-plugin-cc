@@ -443,6 +443,14 @@ rl.on("line", (line) => {
             id: turn.id, status: turn.status, items: [], itemsView: "notLoaded", error: turn.error
           } : turn)
           : [];
+        if (BEHAVIOR === "blocked-native-read" && message.params.includeTurns === true) {
+          fs.writeFileSync(STATE_PATH + ".native-read-reached", String(message.id));
+          void waitForFile(STATE_PATH + ".release-native-read", 15_000).then(
+            () => send({ id: message.id, result: { thread: result } }),
+            (error) => send({ id: message.id, error: { code: -32000, message: error.message } })
+          );
+          break;
+        }
         send({ id: message.id, result: { thread: result } });
         break;
       }
