@@ -10,6 +10,7 @@ they already have.
 ## What You Get
 
 - The `bridge` MCP server for normal direct structured delegation and independent reviews
+- `/codex:development-lead` to guide the main conversation through direct work, bounded delegation, result review, and handoff
 - `/codex:review` for a normal read-only Codex review
 - `/codex:adversarial-review` for a steerable challenge review
 - `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, and `/codex:cancel` to delegate work, hand off sessions, and manage background jobs
@@ -23,9 +24,9 @@ they already have.
 
 ## Install
 
-This repository is the Humble Anvil fork. Its bridge release is version 1.2.0.
+This repository is the Humble Anvil fork. This source targets bridge release 1.4.0.
 The OpenAI marketplace is a separate upstream distribution and does not provide
-this fork's structured model/effort selection.
+this fork's packaged roles or structured model/effort selection.
 
 ### Pinned fork checkout
 
@@ -55,11 +56,11 @@ add a second marketplace or install a parallel `codex` plugin under the same
 identity. If the registered source is upstream, use the pinned fork checkout
 above or deliberately switch the registered source before updating.
 If the fork source is pinned to a fixed older tag such as v1.1.0, refreshing
-that tag cannot deliver v1.2.0; use the pinned checkout above until you
+that tag cannot deliver v1.4.0; use the pinned checkout above until you
 deliberately select an updateable fork ref.
 
 For a first-time packaged install, use a published fork ref containing
-version 1.2.0. Pin the marketplace checkout to that branch or tag when one is
+version 1.4.0. Pin the marketplace checkout to that branch or tag when one is
 available:
 
 ```bash
@@ -68,7 +69,7 @@ available:
 ```
 
 For an existing installation whose verified source is the fork, update the
-marketplace and plugin after version 1.2.0 is available from that source:
+marketplace and plugin after version 1.4.0 is available from that source:
 
 ```bash
 # In a Claude Code session:
@@ -81,7 +82,7 @@ claude plugin update codex@openai-codex
 Start a new Claude Code session after the update to load the new package.
 
 Claude Code gives cached marketplace installs a new copy when the computed
-plugin version changes. Version 1.2.0 identifies this bridge update; confirm
+plugin version changes. Version 1.4.0 identifies this bridge update; confirm
 the fork has it before running the update. See [Anthropic's version and update
 guidance](https://code.claude.com/docs/en/plugins/host-marketplace#release-a-new-version).
 
@@ -92,6 +93,32 @@ After installing, run:
 ```
 
 `/codex:setup` will tell you whether Codex is ready. If Codex is missing and npm is available, it can offer to install Codex for you.
+
+For a bounded read-only project/package diagnostic, use:
+
+```bash
+/codex:setup --diagnose
+```
+
+This checks the loaded package and version, local Claude/Codex CLI version
+compatibility, selected project-level plugin/MCP/model metadata, and whether the
+exact bridge state file exists. It does not start App Server, read or migrate
+state, log in, change settings, or install software. Effective merged settings,
+installed Claude marketplace registrations, state profile/worktree/session
+ownership, and effective model or permissions remain `UNKNOWN` when the host
+does not expose them through a safe read-only interface. The report never reads
+transcripts or prints project-config contents, raw command errors, or
+credentials.
+Project declarations are counted per source; separate settings and host files
+are not presented as duplicate effective registrations because their precedence
+is not established by this check.
+
+On the pinned Claude Code 2.1.341, `claude plugin list --json` and
+`claude plugin marketplace list --json` write Claude configuration metadata,
+including when `CLAUDE_CONFIG_DIR` starts empty. The diagnostic does not run
+those commands. To confirm installed registrations, review a separately backed
+up or isolated Claude configuration and invoke those commands yourself; do not
+treat project-level declarations as proof of the active installation.
 
 If you prefer to install Codex yourself, use:
 
@@ -107,17 +134,35 @@ If Codex is installed but not logged in yet, run:
 
 After install, you should see:
 
-- the slash commands listed below
-- the `codex:codex-rescue` subagent in `/agents`
+- the native `/codex:development-lead` skill and slash commands listed below
+- the packaged `architect`, `implementer`, `researcher`, `investigator`, and `reviewer` subagents in `/agents`
 
 ## Normal structured workflow
 
 Use the `bridge` MCP tools for an authorized implementation task or independent
 review. After granting the exact worktree from a trusted terminal, call
-`start` with the request ID, task key, role, permission profile, focused prompt,
-and optional model/effort selection. Use the same job ID with `wait`, `result`,
+`start` with the request ID, task key, explicit `profile` selector, permission profile, focused prompt,
+and optional supported model/effort selection. Use the same job ID with `wait`, `result`,
 and `ack`. The [structured delegation guide](#structured-delegation) documents
 grants, recovery, permission profiles, and exact resume behavior.
+
+Use the main-conversation `/codex:development-lead` skill to decide whether work is
+authorized, whether the lead can do it directly, and what bounded outcome to
+delegate. It does not create authorization. Packaged roles are `architect`,
+`implementer`, `researcher`, `investigator`, and `reviewer`. Claude's native
+subagent identifiers are plugin-scoped: `codex:architect`, `codex:implementer`,
+`codex:researcher`, `codex:investigator`, and `codex:reviewer`. Use those exact
+identifiers, and stop if a required identifier is absent or ambiguous; never
+substitute a bare same-named local agent. Codex bridge requests use a separate
+`profile` field whose value is the unscoped packaged role ID. Keep
+historical/custom labels in the `role` field; bare labels, including names
+that match packaged IDs, remain legacy and carry no packaged instructions or
+defaults. Supply exactly one of `profile` or `role`.
+
+Packaged Claude architecture and research agents have only `Read`, `Glob`, and
+`Grep`, with no web-search tools. For version-specific or external primary
+sources, the lead or a web-capable provider must gather the sources and pass
+the evidence into the task.
 
 ## Manual slash-command quickstart
 
@@ -282,7 +327,26 @@ Examples:
 Checks whether Codex is installed and authenticated.
 If Codex is missing and npm is available, it can offer to install Codex for you.
 
+Pass `--diagnose` for a read-only package and project-metadata check. It never
+offers installation or changes settings. Some native registration and effective
+configuration details are intentionally reported as `UNKNOWN`; see the
+[diagnostic limits](#read-only-setup-diagnostic) below.
+
 You can also use `/codex:setup` to manage the optional review gate.
+
+#### Read-only setup diagnostic
+
+Use `/codex:setup --diagnose` to inspect bounded project and package metadata
+without opening bridge state or starting a runtime. Project settings are scoped
+inputs; the diagnostic does not claim the merged host settings. See Claude
+Code's [settings and sources](https://code.claude.com/docs/en/settings) for
+host-owned configuration behavior and the limitations above for registration
+checks. For `.codex/config.toml`, it recognizes only unique top-level literal
+`model` and `model_reasoning_effort` string assignments, plus blank and comment
+lines. Any other TOML syntax is reported as unsupported and leaves model and
+effective configuration `UNKNOWN`. Review the complete file against the Codex
+configuration reference in a separately supervised host check; setup does not
+launch Codex or interpret unsupported TOML.
 
 #### Enabling review gate
 
@@ -322,22 +386,39 @@ node /path/to/plugins/codex/scripts/codex-companion.mjs grant-worktree \
 ```
 
 Use `workspace-write` for explicitly authorized implementation worktrees and
-launch that Claude session with `CODEX_COMPANION_ALLOW_WRITE=1`. The
-`reviewer` role requires read-only. Worktree replacement requires a fresh
+launch that Claude session with `CODEX_COMPANION_ALLOW_WRITE=1`. The packaged
+`architect`, `researcher`, `investigator`, and `reviewer` roles require
+read-only permission. Worktree replacement requires a fresh
 grant. Different coordinators have independent grants even under the same OS
 account. These scopes organize bridge access within one user account. OS
 permissions and Codex's native sandbox govern access outside the bridge.
 
+Claude's read-only packaged subagents declare only `Read`, `Glob`, and `Grep`.
+The implementer declares source-editing tools but inherits the session's native
+permission context; the plugin cannot grant a separate OS or exact-path
+sandbox. Codex roles use native read-only or workspace-write sandbox settings.
+The Codex execution sandbox does not revoke MCP or app credentials already
+configured by the operator. Role instructions and tool declarations organize
+work but do not grant project authority or create whole-host isolation.
+
 ### Delegate and recover
 
 - Use `worktrees` to discover granted worktrees. Use `start` with the exact
-  root, a stable request ID, a task key, a role, the permission profile and
-  a focused prompt. Optional `model` and `effort` selections accept the same
-  native values as the companion CLI; `spark` normalizes to
-  `gpt-5.3-codex-spark`, and effort is case-normalized from `none`, `minimal`,
-  `low`, `medium`, `high`, or `xhigh`. Retry a lost reply using identical
-  arguments and request ID. Omitted selections keep the native defaults and
-  the v1.1 request identity.
+  root, a stable request ID, a task key, the `profile` selector, the permission profile,
+  and a focused prompt. Optional packaged-role `model` and `effort` selections
+  must match the pinned 0.175.0 Codex catalog. Unsupported choices fail before
+  admission and supported explicit choices are passed as requested. Omitted
+  selections use the versioned defaults in `plugins/codex/roles/registry.json`.
+  The reviewer defaults to `gpt-6.2-sol` at high effort. Claude investigation
+  uses Haiku and integration roles use Sonnet. Opus remains an explicit caller
+  choice. Retry a lost reply with identical arguments and request ID. A
+  packaged retry returns its original receipt and resolved choices after later
+  package defaults change.
+- Put `architect`, `implementer`, `researcher`, `investigator`, or `reviewer`
+  in the `profile` field for a packaged profile. Put any historical/custom role
+  label in `role`; labels matching packaged IDs remain legacy. Supply exactly
+  one selector. Old stored rows without profile provenance remain legacy when
+  read or resumed.
 - The bridge admits one unresolved writer per repository task and one per
   worktree. Independent worktrees can run concurrently. Manual writable jobs
   can provide `--task-key` to share that key. Writable manual jobs without a
@@ -400,6 +481,17 @@ permissions and Codex's native sandbox govern access outside the bridge.
   for changed source. Result selection evidence distinguishes caller requests,
   native thread configuration, and turn-effective selection; unknown
   turn-effective values remain unknown.
+- Packaged jobs retain the role ID and revision, bounded instruction snapshot
+  and SHA-256, defaults revision, resolved model/effort, and permission profile.
+  The bridge supplies that snapshot through the pinned App Server's
+  `developerInstructions` field on thread start and resume and leaves
+  `baseInstructions` unset. Project instructions continue through Codex's
+  ordinary native discovery path. Deterministic package and fixture checks
+  verify the request fields, not effective Desktop behavior. The hash detects
+  missing or changed profile text before dispatch; it is provenance, not a
+  permission grant. The supported native terminal evidence does not expose a
+  per-turn effective model, effort, or sandbox, so those stay `unknown` unless
+  a future supported evidence source proves them.
 - Closing Claude detaches jobs. `claude --resume <session-id>` recovers the
   same coordinator grants. Startup and compaction hooks surface a compact job
   summary, and paginated discovery can recover older work. An unknown job
@@ -418,29 +510,59 @@ identifiers and evidence.
 
 ### Upgrade and rollback
 
-Close old sessions, finish or explicitly cancel old background jobs, and stop
-old brokers before opening the new plugin. The bridge imports quiescent
-upstream JSON into the registered worktree's rows and keeps a local backup.
-If cleanup is interrupted after the import commits, the next access verifies
-the surviving source files against the committed backup and resumes cleanup.
-Keep any changed or newly discovered files for manual inspection.
-An isolated profile searches its own legacy layout. To import from a separate
-legacy location into that profile, explicitly set `CODEX_COMPANION_LEGACY_STATE_DIR`
-to the old state root during registration.
-If import reports active jobs or invalid legacy data, inspect the original
+Before a same-fork update, verify that `openai-codex` still points to
+`humbleanvil/codex-plugin-cc` and that the package/version being loaded is the
+reviewed fork source. Close Claude sessions and stop their matching brokers.
+Finish or explicitly cancel active jobs and inspect unknown outcomes before
+opening the new package. Preserve unresolved jobs and unread results in the
+existing state root. Same-fork v1.2/v1.3-to-v1.4 keeps the version-2 SQLite
+store and its job/result rows. Old rows remain readable and recoverable, but
+an old role label is never retroactively treated as a packaged profile.
+If the plugin reports a dead-owner or incomplete `.state-migration.lock`, do
+not remove it while any session, broker, task, or worker is active. Follow the
+packaged [interrupted state open procedure](plugins/codex/skills/development-lead/references/bridge-recovery-upgrades.md#recover-an-interrupted-state-open).
+
+Before an upgrade or rollback, take an offline copy of the exact active state
+directory, including SQLite sidecar files and retained job logs. Use the same
+`CODEX_COMPANION_STATE_DIR` and trust-profile values that the sessions used;
+the default store is under `~/.codex/state/codex-companion`. Keep this backup
+local and private. After stopping all sessions and brokers, copy the complete
+directory to a new private destination, for example
+`cp -a "/absolute/path/to/state-root" "/absolute/private-backup/codex-companion-v1.4"`.
+Choose a destination that does not already exist. Do not start a second plugin
+identity or an empty profile to work around missing state.
+
+Rollback to v1.3 is safe only after no queued, running, or unknown v1.4
+packaged job remains. If any does, stay on v1.4 until its exact outcome is
+recovered or its disposition is explicit. Never resume a role-qualified v1.4
+job in v1.3, which cannot restore its packaged instruction snapshot. Stop all
+v1.4 clients and brokers before switching packages. Keep the v1.4 SQLite
+backup intact. If rollback state has to be restored, first reinstall the
+matching v1.4 package and stop old clients; never overwrite newer state while
+any bridge process is active.
+
+New v1.4 bridge threads use `Codex Companion Delegated Task` names, outside
+v1.3's legacy `Codex Companion Task` search prefix. v1.4 standalone manual
+threads use `Codex Companion Manual Task` names. Old generic native names do
+not establish manual or delegated provenance; after a tracked manual row is
+pruned, do not select one with implicit `--resume-last`. Recover a known
+delegated request with its exact bridge job ID. Use `codex resume THREAD_ID`
+for an old thread only after separately verifying and authorizing manual
+continuation. See the packaged [manual resume fence](plugins/codex/skills/development-lead/references/bridge-recovery-upgrades.md#manual-native-resume).
+
+The legacy upstream JSON migration is a separate path. It imports only
+quiescent legacy data and retains a backup while cleaning up the source. If
+import reports active jobs or invalid data, inspect and preserve the original
 files before retrying. If registration detects an experimental per-worktree
 SQLite file, stop its clients and broker, preserve the old directory and any
 SQLite sidecar files together, and move that evidence out of the legacy
-discovery path before retrying. The bridge leaves the candidate files intact.
-Keep execution storage, backups, logs and native history out of shared reports.
+discovery path before retrying. Keep execution storage, backups, logs, and
+native history out of shared reports.
 
 Retention budgets are 50 jobs per worktree, 250 per repository and 1,000 per
 installation. Pruning protects unresolved work and unread results. If those
 jobs fill a budget, admission within that scope stops until there is room.
-Each captured log retains up to 512 KiB. To roll back, first finish or cancel bridge jobs, close
-clients and preserve current results and IDs. Restore the backed-up upstream
-JSON for the relevant worktrees before switching to the old plugin. SQLite
-results created after cutover and native thread histories remain separate.
+Each captured log retains up to 512 KiB.
 
 ## Typical Flows
 

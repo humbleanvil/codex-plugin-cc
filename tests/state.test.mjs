@@ -295,25 +295,85 @@ test("concurrent first accesses serialize legacy import and cleanup", async () =
   try {
     const workspace = cleanup.workspace();
     const stateDir = legacyStateDir(workspace);
+    const installationStateDir = resolveStateDir(workspace);
     fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(installationStateDir, { recursive: true });
+    const initialDb = new DatabaseSync(resolveStateFile(workspace));
+    assert.equal(initialDb.prepare("PRAGMA user_version").get().user_version, 0);
+    assert.equal(initialDb.prepare("PRAGMA journal_mode").get().journal_mode, "delete");
+    initialDb.close();
     fs.writeFileSync(path.join(stateDir, "state.json"), JSON.stringify({
       config: {}, jobs: [{ id: "concurrent-migration-job", status: "completed", result: "single import" }]
     }));
-    const source = childApiScript(`const jobs = store.listJobs(process.argv[1]); process.stdout.write(JSON.stringify(jobs.map((job) => job.id)));`);
-    const [left, right] = await Promise.all([
-      runNodeScript(source, [workspace]),
-      runNodeScript(source, [workspace])
-    ]);
+    const startFile = path.join(installationStateDir, "concurrent-first-open.start");
+    const readyFiles = ["left", "right"].map((side) => path.join(installationStateDir, `concurrent-first-open.${side}.ready`));
+    const source = childApiScript(`
+      import fs from "node:fs";
+      const workspace = process.argv[1];
+      const readyFile = process.argv[2];
+      const startFile = process.argv[3];
+      fs.writeFileSync(readyFile, "ready");
+      const deadline = Date.now() + 10000;
+      while (!fs.existsSync(startFile)) {
+        if (Date.now() >= deadline) throw new Error("Timed out waiting for concurrent-open test gate.");
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      const jobs = store.listJobs(workspace);
+      process.stdout.write(JSON.stringify(jobs.map((job) => job.id)));
+    `);
+    const leftPromise = runNodeScript(source, [workspace, readyFiles[0], startFile]);
+    const rightPromise = runNodeScript(source, [workspace, readyFiles[1], startFile]);
+    const readyDeadline = Date.now() + 10000;
+    while (!readyFiles.every((file) => fs.existsSync(file))) {
+      if (Date.now() >= readyDeadline) throw new Error("Concurrent first-open children did not reach the barrier.");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    fs.writeFileSync(startFile, "start");
+    const [left, right] = await Promise.all([leftPromise, rightPromise]);
     assert.equal(left.code, 0, left.stderr);
     assert.equal(right.code, 0, right.stderr);
     assert.deepEqual(JSON.parse(left.stdout), ["concurrent-migration-job"]);
     assert.deepEqual(JSON.parse(right.stdout), ["concurrent-migration-job"]);
     assert.equal(fs.existsSync(path.join(stateDir, "state.json")), false);
     const db = new DatabaseSync(resolveStateFile(workspace));
+    assert.equal(db.prepare("PRAGMA journal_mode").get().journal_mode, "wal");
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 2);
     assert.equal(db.prepare("SELECT COUNT(*) AS count FROM jobs WHERE id='concurrent-migration-job'").get().count, 1);
     assert.equal(db.prepare("SELECT COUNT(*) AS count FROM worktree_migrations").get().count, 1);
     assert.equal(db.prepare("SELECT COUNT(*) AS count FROM legacy_cleanup_receipts").get().count, 1);
     db.close();
+    const backupDir = path.join(resolveStateDir(workspace), "legacy-backups", getWorktreeIdentity(workspace).worktreeId, "state-json-backup");
+    assert.equal(fs.existsSync(path.join(backupDir, "backup-complete")), true);
+    assert.equal(fs.existsSync(path.join(backupDir, "migration-complete")), true);
+    assert.equal(fs.existsSync(path.join(installationStateDir, ".state-migration.lock")), false);
+  } finally {
+    cleanup();
+  }
+});
+
+test("migration lock publication and dead-owner state fail closed without removing the lock", async () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    const stateDir = resolveStateDir(workspace);
+    const lockFile = path.join(stateDir, ".state-migration.lock");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(lockFile, "", { mode: 0o600 });
+
+    const source = childApiScript(`store.listJobs(process.argv[1]);`);
+    const publishing = await runNodeScript(source, [workspace]);
+    assert.notEqual(publishing.code, 0);
+    assert.match(publishing.stderr, /owner metadata is incomplete or invalid/i);
+    assert.equal(fs.readFileSync(lockFile, "utf8"), "");
+    assert.equal(fs.existsSync(resolveStateFile(workspace)), false);
+
+    const staleLock = Buffer.from(JSON.stringify({ pid: Number.MAX_SAFE_INTEGER, createdAt: Date.now(), lockId: "stale-owner" }));
+    fs.writeFileSync(lockFile, staleLock);
+    const stale = await runNodeScript(source, [workspace]);
+    assert.notEqual(stale.code, 0);
+    assert.match(stale.stderr, /owner .* is not running.*remove only/i);
+    assert.deepEqual(fs.readFileSync(lockFile), staleLock);
+    assert.equal(fs.existsSync(resolveStateFile(workspace)), false);
   } finally {
     cleanup();
   }
@@ -660,6 +720,39 @@ test("multiprocess admission is idempotent and active task keys stay exclusive",
     assert.equal(conflict.activeKey, true);
     assert.equal(conflict.job.id, parsed[0].id);
     assert.throws(() => admitJob(workspace, admission(workspace, { id: "job-4", prompt: "changed payload" })), /reused with different task data/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("packaged profile replay returns its admitted request across later default and instruction revisions", () => {
+  const cleanup = usePluginData();
+  try {
+    const workspace = cleanup.workspace();
+    const original = admission(workspace, { id: "profile-job-1", requestId: "profile-request", role: "profile:reviewer" });
+    original.fingerprintRequest = { prompt: "review exact task", write: false, delegated: true, profile: "reviewer" };
+    original.job.roleProfile = { id: "reviewer", revision: "1.0.0", instructionsSha256: "a".repeat(64) };
+    original.request = {
+      prompt: "review exact task", model: "gpt-6.2-sol", effort: "high",
+      developerInstructions: "Packaged reviewer instructions revision one."
+    };
+    const admitted = admitJob(workspace, original);
+    assert.equal(admitted.created, true);
+
+    const retry = admission(workspace, { id: "profile-job-2", requestId: "profile-request", role: "profile:reviewer" });
+    retry.fingerprintRequest = { ...original.fingerprintRequest };
+    retry.prepare = () => { throw new Error("removed model must not be revalidated for an identical receipt"); };
+    const replay = admitJob(workspace, retry);
+    assert.equal(replay.created, false);
+    assert.equal(replay.duplicate, true);
+    assert.equal(replay.job.id, "profile-job-1");
+    assert.equal(replay.job.roleProfile.revision, "1.0.0");
+    assert.equal(replay.job.request.model, "gpt-6.2-sol");
+    assert.equal(replay.job.request.developerInstructions, "Packaged reviewer instructions revision one.");
+
+    const changedTask = { ...retry, requestId: "profile-request", prepare: undefined,
+      fingerprintRequest: { ...retry.fingerprintRequest, prompt: "changed task" } };
+    assert.throws(() => admitJob(workspace, changedTask), /reused with different task data/);
   } finally {
     cleanup();
   }

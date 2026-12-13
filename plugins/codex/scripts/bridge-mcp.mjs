@@ -8,6 +8,8 @@ import {
   cancelExactJob, enqueueDelegatedTask, normalizeReasoningEffort, normalizeRequestedModel,
   reconcileExactJob
 } from "./codex-companion.mjs";
+import { resolveDelegatedRole } from "./lib/role-profiles.mjs";
+import { resolveSessionId } from "./lib/session-identity.mjs";
 import { readNativeTerminalTurn, steerAppServerTurn } from "./lib/codex.mjs";
 import { runCommandChecked } from "./lib/process.mjs";
 import {
@@ -46,9 +48,11 @@ function tool(name, description, required, properties) {
 
 const tools = [
   tool("start", "Start one Codex job in an explicitly authorized worktree. Retry with the identical request ID and arguments after a lost reply.",
-    ["requestId", "worktree", "taskKey", "role", "permissionProfile", "prompt"],
+    ["requestId", "worktree", "taskKey", "permissionProfile", "prompt"],
     { requestId: id, worktree: { type: "string", minLength: 1, maxLength: 4096 },
-      taskKey: id, role: id, permissionProfile, prompt, model: selectedModel, effort: selectedEffort }),
+      taskKey: id, role: { ...id, description: "Legacy/custom role label. Preserved exactly for compatibility." },
+      profile: { ...id, description: "Explicit packaged role profile." },
+      permissionProfile, prompt, model: selectedModel, effort: selectedEffort }),
   tool("worktrees", "List worktrees explicitly authorized for this Claude session.", [], page),
   tool("list", "List scoped jobs, with unresolved and unread jobs first. Use nextCursor to continue.", [], page),
   tool("get", "Get compact status for an exact job.", ["jobId"], { jobId }),
@@ -137,6 +141,19 @@ function terminal(job) {
 }
 
 function selection(job) {
+  if (job.request?.selection) {
+    const stored = job.request.selection;
+    return {
+      requested: {
+        model: stored.requested?.model ?? null,
+        effort: stored.requested?.effort ?? null,
+        provenance: stored.requested?.model != null || stored.requested?.effort != null ? "request" : "not-specified"
+      },
+      resolved: stored.resolved,
+      nativeThread: job.result?.nativeSelection ?? null,
+      turnEffective: job.result?.turnEffective ?? { model: null, effort: null, provenance: "unknown" }
+    };
+  }
   const specified = job.request && (Object.hasOwn(job.request, "model") || Object.hasOwn(job.request, "effort"));
   return {
     requested: specified
@@ -148,6 +165,13 @@ function selection(job) {
 }
 
 function compact(job) {
+  const roleProfile = job.roleProfile ? {
+    id: job.roleProfile.id,
+    revision: job.roleProfile.revision,
+    instructionsSha256: job.roleProfile.instructionsSha256,
+    defaultsRevision: job.roleProfile.defaultsRevision,
+    packageVersion: job.roleProfile.packageVersion
+  } : null;
   return {
     jobId: job.id,
     status: job.status,
@@ -156,6 +180,8 @@ function compact(job) {
     worktree: job.workspaceRoot,
     taskKey: job.taskKey ?? null,
     role: job.role ?? null,
+    ...(roleProfile ? { roleProfile } : {}),
+    permissionProfile: job.permissionProfile ?? null,
     selection: selection(job),
     threadId: job.threadId ?? null,
     turnId: job.turnId ?? null,
@@ -214,17 +240,23 @@ function resultView(job) {
 }
 
 function outputSourceToken(job, source, text, complete) {
-  return createHash("sha256").update(JSON.stringify({ jobId: job.id, sessionId: job.sessionId,
+  const identity = { jobId: job.id, sessionId: job.sessionId,
     ownerSessionGeneration: job.ownerSessionGeneration, repositoryId: job.repositoryId,
     worktreeId: job.worktreeId, grantGeneration: job.grantGeneration,
     permissionProfile: job.permissionProfile, status: job.status,
-    threadId: job.threadId, turnId: job.turnId,
-    source, complete, text })).digest("hex");
+    threadId: job.threadId, turnId: job.turnId };
+  if (job.roleProfile) {
+    identity.roleProfile = job.roleProfile;
+    identity.selection = selection(job);
+  }
+  return createHash("sha256").update(JSON.stringify({ ...identity, source, complete, text })).digest("hex");
 }
 
 function sameJobIdentity(left, right) {
   return ["id", "status", "sessionId", "ownerSessionGeneration", "repositoryId", "worktreeId", "grantGeneration",
-    "workspaceRoot", "threadId", "turnId", "permissionProfile"].every((key) => left[key] === right[key]);
+    "workspaceRoot", "threadId", "turnId", "permissionProfile"].every((key) => left[key] === right[key]) &&
+    JSON.stringify(left.roleProfile ?? null) === JSON.stringify(right.roleProfile ?? null) &&
+    JSON.stringify(left.request?.selection ?? null) === JSON.stringify(right.request?.selection ?? null);
 }
 
 async function resultPage(job, offset, limit = 2048, requestedSourceToken = null, { readOwned, liveScope, checkSession } = {}) {
@@ -281,9 +313,11 @@ async function resultPage(job, offset, limit = 2048, requestedSourceToken = null
   if (offset > 0 && !requestedSourceToken) throw new InputError("Continue result paging with the sourceToken from the first page.");
   if (requestedSourceToken && requestedSourceToken !== sourceToken) throw new InputError("The exact result source changed; restart paging at offset zero.");
   const usage = job.result?.usage ?? null;
+  const roleProfile = compact(job).roleProfile;
   return {
     jobId: job.id, sessionId: job.sessionId, repositoryId: job.repositoryId,
     worktreeId: job.worktreeId, permissionProfile: job.permissionProfile ?? null,
+    ...(roleProfile ? { roleProfile } : {}),
     threadId: job.threadId ?? null, turnId: job.turnId ?? null,
     status: job.status, nativeStatus,
     selection: selection(job),
@@ -332,7 +366,7 @@ async function callTool(name, args) {
   const definition = toolByName.get(name);
   if (!definition) throw new InputError("Unknown tool.");
   assertArguments(definition, args);
-  const ownerSessionId = process.env.CLAUDE_CODE_SESSION_ID ?? process.env.CODEX_COMPANION_SESSION_ID;
+  const ownerSessionId = resolveSessionId();
   if (!ownerSessionId || !new RegExp(IDENTIFIER).test(ownerSessionId) || ownerSessionId.length > 128) {
     throw new InputError("Start this server from an identified Claude Code session.");
   }
@@ -370,9 +404,10 @@ async function callTool(name, args) {
     return { jobs: result.jobs.map(compact), nextCursor: result.nextCursor };
   }
   if (name === "start") {
-    if (args.role === "reviewer" && args.permissionProfile !== "read-only") {
-      throw new InputError("The reviewer role requires read-only permission.");
+    if (Object.hasOwn(args, "profile") === Object.hasOwn(args, "role")) {
+      throw new InputError("Provide exactly one of profile (packaged) or role (legacy/custom).");
     }
+    const scope = authorizedWorktree(args.worktree, ownerSessionId);
     let model;
     let effort;
     try {
@@ -384,10 +419,35 @@ async function callTool(name, args) {
     if ((Object.hasOwn(args, "model") && !model) || (Object.hasOwn(args, "effort") && !effort)) {
       throw new InputError("Model and effort selections must not be blank.");
     }
-    return submit(authorizedWorktree(args.worktree, ownerSessionId), {
-      ...args,
+    const role = Object.hasOwn(args, "profile") ? `profile:${args.profile}` : args.role;
+    const fingerprintRequest = {
+      cwd: scope.worktreeRoot,
+      prompt: args.prompt,
+      write: args.permissionProfile === "workspace-write",
+      resumeThreadId: args.resumeThreadId ?? null,
+      delegated: true,
+      ...(Object.hasOwn(args, "profile") ? { profile: args.profile } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(effort !== undefined ? { effort } : {})
+    };
+    const prepare = () => {
+      try {
+        const resolved = resolveDelegatedRole({
+          ...args,
+          worktreeRoot: scope.worktreeRoot,
+          ...(model !== undefined ? { model } : {}),
+          ...(effort !== undefined ? { effort } : {})
+        });
+        return resolved;
+      } catch (error) {
+        throw new InputError(error.message);
+      }
+    };
+    return submit(scope, {
+      ...args,
+      role,
+      prepare,
+      fingerprintRequest
     });
   }
 
@@ -422,10 +482,14 @@ async function callTool(name, args) {
         throw new InputError("Resume requires the original admitted source revision. Start a new job for changed source.");
       }
       return submit(liveScope(), {
-        requestId: args.requestId, prompt: args.prompt, taskKey: job.taskKey, role: job.role,
+        requestId: args.requestId, prompt: args.prompt, taskKey: job.taskKey,
+        ...(job.roleProfile ? { profile: job.roleProfile.id, role: `profile:${job.roleProfile.id}` } : { role: job.role }),
         permissionProfile: job.permissionProfile, resumeFromJobId: job.id, resumeThreadId: job.threadId,
         ...(job.request && Object.hasOwn(job.request, "model") ? { model: job.request.model } : {}),
-        ...(job.request && Object.hasOwn(job.request, "effort") ? { effort: job.request.effort } : {})
+        ...(job.request && Object.hasOwn(job.request, "effort") ? { effort: job.request.effort } : {}),
+        roleProfile: job.roleProfile ?? null,
+        developerInstructions: job.request?.developerInstructions ?? null,
+        selection: job.request?.selection ?? null
       }, resumeSourceCut);
     case "reconcile": {
       liveScope();

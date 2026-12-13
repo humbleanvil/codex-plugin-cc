@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import process from "node:process";
+import { SESSION_ID_ENV } from "./session-identity.mjs";
 
 import {
   claimJob,
@@ -12,7 +13,7 @@ import {
   upsertJob
 } from "./state.mjs";
 
-export const SESSION_ID_ENV = "CODEX_COMPANION_SESSION_ID";
+export { SESSION_ID_ENV };
 
 // Per-job retention ceilings: 512 KiB of log, 192 KiB of result JSON, 64 KiB rendered text.
 export const MAX_JOB_LOG_BYTES = 512 * 1024;

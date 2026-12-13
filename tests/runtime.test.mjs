@@ -17,6 +17,7 @@ import {
 } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { readNativeTerminalTurn, steerAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
+import { resolveCancelableJob } from "../plugins/codex/scripts/lib/job-control.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 import {
   beginBrokerStartup,
@@ -574,9 +575,13 @@ test("review logs reasoning summaries and review output to the job log", () => {
   assert.match(log, /Reviewed uncommitted changes\./);
 });
 
-test("task --resume-last resumes the latest persisted task thread", () => {
+test("task --resume-last resumes the latest persisted task thread", (t) => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
+  t.after(() => {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  });
   installFakeCodex(binDir);
   initRuntimeRepo(repo);
   fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
@@ -588,6 +593,8 @@ test("task --resume-last resumes the latest persisted task thread", () => {
     env: buildEnv(binDir)
   });
   assert.equal(firstRun.status, 0, firstRun.stderr);
+  const firstNativeState = JSON.parse(fs.readFileSync(fakeCodexStatePath(binDir, repo), "utf8"));
+  assert.match(firstNativeState.threads[0].name, /^Codex Companion Manual Task:/);
 
   const result = run("node", [SCRIPT, "task", "--resume-last", "follow up"], {
     cwd: repo,
@@ -596,6 +603,84 @@ test("task --resume-last resumes the latest persisted task thread", () => {
 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "Resumed the prior run.\nFollow-up prompt accepted.\n");
+});
+
+test("sessionless resume skips newer delegated threads and retained delegated IDs", (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  t.after(() => {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  });
+  installFakeCodex(binDir);
+  initRuntimeRepo(repo);
+  const statePath = fakeCodexStatePath(binDir, repo);
+  const cwd = fs.realpathSync(repo);
+  const nativeThread = (id, name, updatedAt) => ({
+    id, cwd, name, preview: "", ephemeral: false, createdAt: updatedAt - 1, updatedAt, turns: []
+  });
+  fs.writeFileSync(statePath, JSON.stringify({
+    nextThreadId: 1,
+    nextTurnId: 1,
+    turnStartCount: 0,
+    appServerStarts: 0,
+    capabilities: null,
+    threads: [
+      nativeThread("thr-latest-delegated", "Codex Companion Delegated Task: newest", 3),
+      nativeThread("thr-retained-delegated", "Codex Companion Manual Task: stale collision", 2),
+      nativeThread("thr-manual", "Codex Companion Manual Task: standalone", 1)
+    ]
+  }));
+  const env = buildEnv(binDir);
+  delete env.CLAUDE_CODE_SESSION_ID;
+  delete env.CODEX_COMPANION_SESSION_ID;
+  seedStateFromJson(repo, JSON.stringify({ jobs: [{
+    id: "known-delegated",
+    requestId: "bridge-request",
+    status: "completed",
+    title: "Codex Delegation",
+    jobClass: "task",
+    threadId: "thr-retained-delegated",
+    updatedAt: "2026-12-13T10:00:00.000Z"
+  }] }));
+
+  const result = run("node", [SCRIPT, "task", "--resume-last", "manual follow-up"], { cwd: repo, env });
+  assert.equal(result.status, 0, result.stderr);
+  const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(fakeState.lastTurnStart.threadId, "thr-manual");
+});
+
+test("sessionless resume refuses only packaged or ambiguous historical candidates", (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  t.after(() => {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  });
+  installFakeCodex(binDir);
+  initRuntimeRepo(repo);
+  const statePath = fakeCodexStatePath(binDir, repo);
+  const cwd = fs.realpathSync(repo);
+  fs.writeFileSync(statePath, JSON.stringify({
+    nextThreadId: 1,
+    nextTurnId: 1,
+    turnStartCount: 0,
+    appServerStarts: 0,
+    capabilities: null,
+    threads: [
+      { id: "thr-latest-delegated", cwd, name: "Codex Companion Delegated Task: newest", createdAt: 2, updatedAt: 3, turns: [] },
+      { id: "thr-ambiguous-legacy", cwd, name: "Codex Companion Task: v1.3 generic", createdAt: 1, updatedAt: 2, turns: [] }
+    ]
+  }));
+  const env = buildEnv(binDir);
+  delete env.CLAUDE_CODE_SESSION_ID;
+  delete env.CODEX_COMPANION_SESSION_ID;
+
+  const result = run("node", [SCRIPT, "task", "--resume-last", "must not dispatch"], { cwd: repo, env });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /No previous Codex task thread was found for this repository\./);
+  const fakeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(fakeState.turnStartCount, 0);
 });
 
 test("task-resume-candidate returns the latest rescue thread from the current session", () => {
@@ -2111,6 +2196,45 @@ test("cancel without a job id ignores active jobs from other Claude sessions", (
 
   const state = loadStateAt(workspace, stateDir);
   assert.equal(state.jobs[0].status, "running");
+});
+
+test("default cancel selection uses native Claude session before stale companion session", () => {
+  const workspace = makeTempDir();
+  const stateDir = makeTempDir("codex-plugin-state-");
+  initRuntimeRepo(workspace);
+  seedStateFromJsonAt(workspace, JSON.stringify({
+    version: 1,
+    config: { stopReviewGate: false },
+    jobs: [
+      {
+        id: "task-native-session",
+        status: "running",
+        title: "Native session task",
+        jobClass: "task",
+        sessionId: "session-native",
+        updatedAt: new Date().toISOString()
+      },
+      {
+        id: "task-stale-session",
+        status: "running",
+        title: "Stale companion task",
+        jobClass: "task",
+        sessionId: "session-stale",
+        updatedAt: new Date().toISOString()
+      }
+    ]
+  }), stateDir);
+  const env = {
+    CLAUDE_CODE_SESSION_ID: "session-native",
+    CODEX_COMPANION_SESSION_ID: "session-stale"
+  };
+
+  const selected = withStateDir(stateDir, () => resolveCancelableJob(workspace, "", { env }));
+  const explicit = withStateDir(stateDir, () => resolveCancelableJob(workspace, "task-stale-session", { env }));
+  assert.equal(selected.job.id, "task-native-session");
+  assert.equal(explicit.job.id, "task-stale-session");
+  const state = loadStateAt(workspace, stateDir);
+  assert.deepEqual(state.jobs.map((job) => job.status), ["running", "running"]);
 });
 
 test("cancel with a job id can still target an active job from another Claude session", () => {
