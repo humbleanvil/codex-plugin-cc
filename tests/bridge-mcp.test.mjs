@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
@@ -13,17 +13,27 @@ import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 
 const server = fileURLToPath(new URL("../plugins/codex/scripts/bridge-mcp.mjs", import.meta.url));
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const stateModule = new URL("../plugins/codex/scripts/lib/state.mjs", import.meta.url);
 const trackedModule = new URL("../plugins/codex/scripts/lib/tracked-jobs.mjs", import.meta.url);
 const nativeModule = new URL("../plugins/codex/scripts/lib/codex.mjs", import.meta.url);
 const brokerModule = new URL("../plugins/codex/scripts/lib/broker-lifecycle.mjs", import.meta.url);
 const companion = fileURLToPath(new URL("../plugins/codex/scripts/codex-companion.mjs", import.meta.url));
 const hook = fileURLToPath(new URL("../plugins/codex/scripts/session-lifecycle-hook.mjs", import.meta.url));
-const pluginVersion = JSON.parse(fs.readFileSync(new URL("../plugins/codex/.claude-plugin/plugin.json", import.meta.url), "utf8")).version;
+const ACCEPTED_V1_3 = "951f0347f758397fa15f1bc784301224e1d03b9b";
+const HAS_ACCEPTED_V1_3 = run("git", ["cat-file", "-e", `${ACCEPTED_V1_3}^{commit}`], { cwd: ROOT }).status === 0;
 
 function checkedGit(cwd, ...args) {
   const result = run("git", args, { cwd });
   assert.equal(result.status, 0, result.stderr);
+}
+
+function acceptedV1_3Bridge(temporaryRoot) {
+  const archive = execFileSync("git", ["archive", ACCEPTED_V1_3, "plugins/codex"], { cwd: ROOT });
+  execFileSync("tar", ["-x", "-f", "-", "-C", temporaryRoot], { cwd: ROOT, input: archive });
+  const bridge = path.join(temporaryRoot, "plugins/codex/scripts/bridge-mcp.mjs");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(temporaryRoot, "plugins/codex/.claude-plugin/plugin.json"), "utf8")).version, "1.3.0");
+  return bridge;
 }
 
 function fixture(t, behavior, isolatedNative = false) {
@@ -84,8 +94,8 @@ function fixture(t, behavior, isolatedNative = false) {
     assert.equal(cleanup.status, 0, cleanup.stderr);
   }
 
-  async function connect(cwd = repo, session = "session-a", allowWrite = "0") {
-    const child = spawn(process.execPath, [server], {
+  async function connect(cwd = repo, session = "session-a", allowWrite = "0", bridgeScript = server) {
+    const child = spawn(process.execPath, [bridgeScript], {
       cwd, env: { ...env, CLAUDE_CODE_SESSION_ID: session, CODEX_COMPANION_ALLOW_WRITE: allowWrite }
     });
     clients.add(child);
@@ -116,7 +126,8 @@ function fixture(t, behavior, isolatedNative = false) {
     const initialized = await request("initialize", { protocolVersion: "2025-11-25", capabilities: {},
       clientInfo: { name: "test", version: "1" } });
     assert.equal(initialized.result.protocolVersion, "2025-11-25");
-    assert.deepEqual(initialized.result.serverInfo, { name: "codex-bridge", version: pluginVersion });
+    const bridgeVersion = JSON.parse(fs.readFileSync(path.resolve(path.dirname(bridgeScript), "../.claude-plugin/plugin.json"), "utf8")).version;
+    assert.deepEqual(initialized.result.serverInfo, { name: "codex-bridge", version: bridgeVersion });
     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
     return {
       async listTools() {
@@ -225,6 +236,66 @@ test("packaged role defaults, instruction provenance, and exact resume survive t
   assert.equal(nativeResumed.lastTurnStart.threadId, prior.threadId);
   assert.equal(nativeResumed.lastTurnStart.model, "gpt-6-luna");
   assert.equal(nativeResumed.lastTurnStart.effort, "low");
+});
+
+test("accepted v1.3 bridge rows survive v1.4 resume and compatible rollback after packaged work is settled", {
+  timeout: 35_000,
+  skip: HAS_ACCEPTED_V1_3 ? false : `accepted source ${ACCEPTED_V1_3} is absent from this checkout; no network fetch attempted`
+}, async (t) => {
+  const { root, repo, connect, fakeStateFile, env } = fixture(t);
+  const bridgeV1_3 = acceptedV1_3Bridge(root);
+  const pluginV1_3 = path.resolve(path.dirname(bridgeV1_3), "..");
+  const oldHook = path.join(pluginV1_3, "scripts/session-lifecycle-hook.mjs");
+  const oldCompanion = path.join(pluginV1_3, "scripts/codex-companion.mjs");
+  const oldLifecycle = run(process.execPath, [oldHook, "SessionStart"], {
+    cwd: repo, env,
+    input: JSON.stringify({ hook_event_name: "SessionStart", cwd: repo, session_id: "session-a" })
+  });
+  assert.equal(oldLifecycle.status, 0, oldLifecycle.stderr);
+  const oldGrant = run(process.execPath, [oldCompanion, "grant-worktree", "--cwd", repo,
+    "--session", "session-a", "--profile", "read-only", "--json"], { cwd: repo, env });
+  assert.equal(oldGrant.status, 0, oldGrant.stderr);
+
+  const oldClient = await connect(repo, "session-a", "0", bridgeV1_3);
+  const oldJob = await data(oldClient, "start", start(repo, {
+    requestId: "accepted-v1.3-request", taskKey: "accepted-v1.3-task", role: "reviewer",
+    prompt: "Read the fixture source using the accepted legacy bridge."
+  }));
+  assert.equal(oldJob.roleProfile, undefined);
+  assert.equal((await data(oldClient, "wait", { jobId: oldJob.jobId, timeoutMs: 12_000 })).status, "completed");
+  assert.equal(JSON.parse(fs.readFileSync(fakeStateFile, "utf8")).lastThreadStart.developerInstructions, null);
+  oldClient.close();
+
+  const current = await connect();
+  const upgradedRead = await data(current, "result", { jobId: oldJob.jobId });
+  assert.equal(upgradedRead.jobId, oldJob.jobId);
+  assert.equal(upgradedRead.roleProfile, undefined);
+  const upgradedResume = await data(current, "resume", {
+    jobId: oldJob.jobId, requestId: "v1.4-resume-of-v1.3-row", prompt: "Continue with the old thread."
+  });
+  assert.equal(upgradedResume.roleProfile, undefined);
+  assert.equal((await data(current, "wait", { jobId: upgradedResume.jobId, timeoutMs: 12_000 })).status, "completed");
+  const resumedNative = JSON.parse(fs.readFileSync(fakeStateFile, "utf8"));
+  assert.equal(resumedNative.lastThreadResume.developerInstructions, null);
+
+  const packaged = await data(current, "start", start(repo, {
+    requestId: "v1.4-packaged-transition-row", taskKey: "v1.4-packaged-transition-task",
+    profile: "reviewer", prompt: "Complete packaged work before the documented rollback fence."
+  }));
+  assert.equal(packaged.roleProfile.id, "reviewer");
+  assert.equal((await data(current, "wait", { jobId: packaged.jobId, timeoutMs: 12_000 })).status, "completed");
+  assert.equal((await data(current, "ack", { jobId: packaged.jobId })).acknowledged, true);
+  const beforeRollback = await data(current, "list", { limit: 12 });
+  assert.equal(beforeRollback.jobs.some(job => job.roleProfile && ["queued", "running", "unknown"].includes(job.status)), false);
+  current.close();
+
+  // Do not start the accepted v1.3 bridge while packaged work is unresolved;
+  // it cannot restore the v1.4 instruction snapshot on resume.
+  const rollbackClient = await connect(repo, "session-a", "0", bridgeV1_3);
+  const rollbackRead = await data(rollbackClient, "result", { jobId: oldJob.jobId });
+  assert.equal(rollbackRead.jobId, oldJob.jobId);
+  assert.equal(rollbackRead.role, "reviewer");
+  assert.equal(rollbackRead.roleProfile, undefined);
 });
 
 test("packaged role and selection errors fail before admission while legacy compatibility remains explicit", { timeout: 20_000 }, async (t) => {
