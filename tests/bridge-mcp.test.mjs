@@ -213,6 +213,8 @@ test("packaged role defaults, instruction provenance, and exact resume survive t
   assert.equal((await data(client, "wait", { jobId: first.jobId, timeoutMs: 12_000 })).status, "completed");
 
   const nativeFirst = JSON.parse(fs.readFileSync(fakeStateFile, "utf8"));
+  assert.match(nativeFirst.threads[0].name, /^Codex Companion Delegated Task:/);
+  assert.doesNotMatch(nativeFirst.threads[0].name, /^Codex Companion Task/);
   assert.equal(nativeFirst.lastThreadStart.model, "gpt-6-luna");
   assert.match(nativeFirst.lastThreadStart.developerInstructions, /Packaged role: researcher/);
   assert.match(nativeFirst.lastThreadStart.developerInstructions, /read the exact canonical repository instruction and skill paths supplied with the task/i);

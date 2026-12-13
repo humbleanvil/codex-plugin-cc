@@ -149,10 +149,20 @@ grants, recovery, permission profiles, and exact resume behavior.
 Use the main-conversation `/codex:development-lead` skill to decide whether work is
 authorized, whether the lead can do it directly, and what bounded outcome to
 delegate. It does not create authorization. Packaged roles are `architect`,
-`implementer`, `researcher`, `investigator`, and `reviewer`. Select one with the
-`profile` field. Keep historical/custom labels in the `role` field; bare labels,
-including names that match packaged IDs, remain legacy and carry no packaged
-instructions or defaults. Supply exactly one of `profile` or `role`.
+`implementer`, `researcher`, `investigator`, and `reviewer`. Claude's native
+subagent identifiers are plugin-scoped: `codex:architect`, `codex:implementer`,
+`codex:researcher`, `codex:investigator`, and `codex:reviewer`. Use those exact
+identifiers, and stop if a required identifier is absent or ambiguous; never
+substitute a bare same-named local agent. Codex bridge requests use a separate
+`profile` field whose value is the unscoped packaged role ID. Keep
+historical/custom labels in the `role` field; bare labels, including names
+that match packaged IDs, remain legacy and carry no packaged instructions or
+defaults. Supply exactly one of `profile` or `role`.
+
+Packaged Claude architecture and research agents have only `Read`, `Glob`, and
+`Grep`, with no web-search tools. For version-specific or external primary
+sources, the lead or a web-capable provider must gather the sources and pass
+the evidence into the task.
 
 ## Manual slash-command quickstart
 
@@ -508,6 +518,9 @@ opening the new package. Preserve unresolved jobs and unread results in the
 existing state root. Same-fork v1.2/v1.3-to-v1.4 keeps the version-2 SQLite
 store and its job/result rows. Old rows remain readable and recoverable, but
 an old role label is never retroactively treated as a packaged profile.
+If the plugin reports a dead-owner or incomplete `.state-migration.lock`, do
+not remove it while any session, broker, task, or worker is active. Follow the
+packaged [interrupted state open procedure](plugins/codex/skills/development-lead/references/bridge-recovery-upgrades.md#recover-an-interrupted-state-open).
 
 Before an upgrade or rollback, take an offline copy of the exact active state
 directory, including SQLite sidecar files and retained job logs. Use the same
@@ -527,6 +540,15 @@ v1.4 clients and brokers before switching packages. Keep the v1.4 SQLite
 backup intact. If rollback state has to be restored, first reinstall the
 matching v1.4 package and stop old clients; never overwrite newer state while
 any bridge process is active.
+
+New v1.4 bridge threads use `Codex Companion Delegated Task` names, outside
+v1.3's legacy `Codex Companion Task` search prefix. v1.4 standalone manual
+threads use `Codex Companion Manual Task` names. Old generic native names do
+not establish manual or delegated provenance; after a tracked manual row is
+pruned, do not select one with implicit `--resume-last`. Recover a known
+delegated request with its exact bridge job ID. Use `codex resume THREAD_ID`
+for an old thread only after separately verifying and authorizing manual
+continuation. See the packaged [manual resume fence](plugins/codex/skills/development-lead/references/bridge-recovery-upgrades.md#manual-native-resume).
 
 The legacy upstream JSON migration is a separate path. It imports only
 quiescent legacy data and retains a backup while cleaning up the source. If

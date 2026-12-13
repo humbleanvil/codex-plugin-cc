@@ -9,6 +9,8 @@ The rescue command invokes the `codex:codex-rescue` agent, which forwards one `t
 - `--write` is forwarded only for an explicit request to implement or change files. Otherwise remain read-only.
 - `--resume` means `task --resume-last`; `--fresh` means a fresh `task`. Never infer continuation from wording or repository history. If neither was given, use the rescue command's existing same-session resume choice before dispatch.
 
+Implicit CLI resume is fenced to an eligible tracked manual task for the current session, or to a positively identified `Codex Companion Manual Task` thread when no session is available. Retained thread IDs from delegated jobs are excluded. Historical `Codex Companion Task` threads are ambiguous after their tracking row is pruned and are not selected implicitly. Use the exact bridge job ID for known delegated recovery; use direct `codex resume <thread-id>` only after separate operator authorization and verification of an intended manual thread.
+
 The rescue agent makes exactly one call to:
 
 ```bash

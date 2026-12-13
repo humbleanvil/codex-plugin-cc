@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import { parseArgs, splitRawArgumentString } from "./lib/args.mjs";
 import {
+    buildPersistentDelegatedTaskThreadName,
     buildPersistentTaskThreadName,
     DEFAULT_CONTINUE_PROMPT,
     findLatestTaskThread,
@@ -334,7 +335,8 @@ function findLatestResumableTaskJob(jobs) {
       (job) =>
         job.jobClass === "task" &&
         job.threadId &&
-        !job.requestId &&
+        job.requestId == null &&
+        !job.roleProfile &&
         ["completed", "failed", "cancelled", "interrupted"].includes(job.status)
     ) ?? null
   );
@@ -377,7 +379,10 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
     return null;
   }
 
-  return findLatestTaskThread(workspaceRoot);
+  const knownDelegatedThreads = visibleJobs
+    .filter((job) => (job.requestId != null || job.roleProfile) && job.threadId)
+    .map((job) => job.threadId);
+  return findLatestTaskThread(workspaceRoot, { excludeThreadIds: knownDelegatedThreads });
 }
 
 function verifyJobDispatch(workspaceRoot, { jobId, ownerContext }) {
@@ -548,7 +553,9 @@ async function executeTaskRun(request) {
     requireBroker: Boolean(request.delegated),
     expectedWorkspace: workspaceRoot,
     beforeTurnStart: () => verifyJobDispatch(workspaceRoot, request),
-    threadName: resumeThreadId ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
+    threadName: resumeThreadId ? null : request.delegated
+      ? buildPersistentDelegatedTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
+      : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";

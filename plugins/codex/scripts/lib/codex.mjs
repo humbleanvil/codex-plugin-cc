@@ -49,7 +49,8 @@ import { loadBrokerSession } from "./broker-lifecycle.mjs";
 import { binaryAvailable } from "./process.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
-const TASK_THREAD_PREFIX = "Codex Companion Task";
+const MANUAL_TASK_THREAD_PREFIX = "Codex Companion Manual Task";
+const DELEGATED_TASK_THREAD_PREFIX = "Codex Companion Delegated Task";
 const DEFAULT_CONTINUE_PROMPT =
   "Continue from the current thread state. Pick the next highest-value step and follow through until the task is resolved.";
 const EXTERNAL_AGENT_IMPORT_COMPLETED = "externalAgentConfig/import/completed";
@@ -123,9 +124,9 @@ function looksLikeVerificationCommand(command) {
   );
 }
 
-function buildTaskThreadName(prompt) {
+function buildTaskThreadName(prompt, prefix) {
   const excerpt = shorten(prompt, 56);
-  return excerpt ? `${TASK_THREAD_PREFIX}: ${excerpt}` : TASK_THREAD_PREFIX;
+  return excerpt ? `${prefix}: ${excerpt}` : prefix;
 }
 
 function extractThreadId(message) {
@@ -1501,7 +1502,7 @@ export async function runAppServerTurn(cwd, options = {}) {
   }, { durable: options.durable === true, requireBroker: options.requireBroker === true });
 }
 
-export async function findLatestTaskThread(cwd) {
+export async function findLatestTaskThread(cwd, { excludeThreadIds = [] } = {}) {
   const availability = getCodexAvailability(cwd);
   if (!availability.available) {
     throw new Error("Codex CLI is not installed or is missing required runtime support. Install it with `npm install -g @openai/codex`, then rerun `/codex:setup`.");
@@ -1513,18 +1514,22 @@ export async function findLatestTaskThread(cwd) {
       limit: 20,
       sortKey: "updated_at",
       sourceKinds: ["appServer"],
-      searchTerm: TASK_THREAD_PREFIX
+      searchTerm: MANUAL_TASK_THREAD_PREFIX
     });
 
-    return (
-      response.data.find((thread) => typeof thread.name === "string" && thread.name.startsWith(TASK_THREAD_PREFIX)) ??
-      null
-    );
+    const excluded = new Set(excludeThreadIds);
+    return response.data.find((thread) =>
+      typeof thread.name === "string" && thread.name.startsWith(MANUAL_TASK_THREAD_PREFIX) && !excluded.has(thread.id)
+    ) ?? null;
   });
 }
 
 export function buildPersistentTaskThreadName(prompt) {
-  return buildTaskThreadName(prompt);
+  return buildTaskThreadName(prompt, MANUAL_TASK_THREAD_PREFIX);
+}
+
+export function buildPersistentDelegatedTaskThreadName(prompt) {
+  return buildTaskThreadName(prompt, DELEGATED_TASK_THREAD_PREFIX);
 }
 
 export function parseStructuredOutput(rawOutput, fallback = {}) {
@@ -1558,4 +1563,4 @@ export function readOutputSchema(schemaPath) {
   return readJsonFile(schemaPath);
 }
 
-export { DEFAULT_CONTINUE_PROMPT, TASK_THREAD_PREFIX };
+export { DEFAULT_CONTINUE_PROMPT, DELEGATED_TASK_THREAD_PREFIX, MANUAL_TASK_THREAD_PREFIX };

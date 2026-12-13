@@ -451,10 +451,27 @@ function takeMigrationLock(stateDir) {
   for (let attempt = 0; attempt < 500; attempt += 1) {
     try {
       const fd = fs.openSync(lockFile, "wx", 0o600);
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+      const owner = { pid: process.pid, createdAt: Date.now(), lockId: randomUUID() };
+      try {
+        fs.writeFileSync(fd, JSON.stringify(owner));
+      } catch (error) {
+        fs.closeSync(fd);
+        throw new Error(`Could not publish state migration lock owner metadata at ${lockFile}; preserve the lock and inspect it before retrying.`, { cause: error });
+      }
       return () => {
         fs.closeSync(fd);
-        fs.rmSync(lockFile, { force: true });
+        let current;
+        try {
+          const stat = fs.lstatSync(lockFile);
+          if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error(`State migration lock is not a regular file: ${lockFile}`);
+          current = JSON.parse(fs.readFileSync(lockFile, "utf8"));
+        } catch (error) {
+          throw new Error(`State migration lock ownership could not be verified at ${lockFile}; refusing to remove it.`, { cause: error });
+        }
+        if (current?.lockId !== owner.lockId || current?.pid !== owner.pid) {
+          throw new Error(`State migration lock ownership changed at ${lockFile}; refusing to remove another process's lock.`);
+        }
+        fs.unlinkSync(lockFile);
       };
     } catch (error) {
       if (error?.code !== "EEXIST") {
@@ -462,23 +479,36 @@ function takeMigrationLock(stateDir) {
       }
       try {
         const stat = fs.lstatSync(lockFile);
-        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error(`State migration lock is not a regular file: ${lockFile}`);
+        if (stat.nlink === 0) continue;
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
+          throw new Error(`State migration lock path is not a private regular file at ${lockFile}; stop all plugin clients and brokers, verify no state operation is active, then inspect and recover only this path.`);
+        }
       } catch (statError) {
         if (statError?.code === "ENOENT") continue;
         throw statError;
       }
-      let owner = null;
-      try {
-        owner = JSON.parse(fs.readFileSync(lockFile, "utf8"));
-      } catch {}
-      if (owner && isProcessAlive(owner.pid)) {
-        Atomics.wait(sleeper, 0, 0, 10);
-        continue;
-      }
-      fs.rmSync(lockFile, { force: true });
+      Atomics.wait(sleeper, 0, 0, 10);
     }
   }
-  throw new Error("Timed out waiting for state migration to finish; retry the operation.");
+  let finalOwner = null;
+  try {
+    const stat = fs.lstatSync(lockFile);
+    if (stat.nlink === 0) throw new Error(`State migration lock disappeared while waiting at ${lockFile}; retry the operation.`);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
+      throw new Error(`State migration lock path is not a private regular file at ${lockFile}; stop all plugin clients and brokers, verify no state operation is active, then inspect and recover only this path.`);
+    }
+    try { finalOwner = JSON.parse(fs.readFileSync(lockFile, "utf8")); } catch {}
+  } catch (error) {
+    if (error?.code === "ENOENT") throw new Error(`State migration lock disappeared while waiting at ${lockFile}; retry the operation.`);
+    throw error;
+  }
+  if (Number.isSafeInteger(finalOwner?.pid) && finalOwner.pid > 0) {
+    if (!isProcessAlive(finalOwner.pid)) {
+      throw new Error(`State migration lock owner ${finalOwner.pid} is not running. Stop all plugin clients and brokers, verify no state operation is active, then remove only ${lockFile} and retry.`);
+    }
+    throw new Error(`Timed out waiting for state migration lock ${lockFile} held by process ${finalOwner.pid}; stop all plugin clients and brokers before retrying.`);
+  }
+  throw new Error(`State migration lock owner metadata is incomplete or invalid at ${lockFile}; refusing to remove it. Stop all plugin clients and brokers, verify no state operation is active, inspect the lock, and remove only that file before retrying.`);
 }
 
 function legacyJobIds(legacy) {
@@ -722,20 +752,24 @@ function openDatabase(dbPath) {
     }
   }
   const db = new DatabaseSync(dbPath);
-  db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;");
-  const mode = db.prepare("PRAGMA journal_mode").get()?.journal_mode;
-  if (mode !== "wal") db.exec("PRAGMA journal_mode = WAL");
-  const integrity = db.prepare("PRAGMA quick_check").get()?.quick_check;
-  if (integrity !== "ok") {
-    db.close();
-    throw new Error(`State database integrity check failed (${integrity ?? "unknown"}); refusing to continue.`);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;");
+    const mode = db.prepare("PRAGMA journal_mode").get()?.journal_mode;
+    if (mode !== "wal") db.exec("PRAGMA journal_mode = WAL");
+    return db;
+  } catch (error) {
+    try { db.close(); } catch {}
+    throw error;
   }
-  return db;
 }
 
-function initializeStoreLocked(stateDir, dbPath) {
+function openInitializedDatabase(stateDir, dbPath) {
+  // The file can already exist while its first opener is changing journal mode
+  // or publishing the schema. Serialize only open/bootstrap; run the integrity
+  // scan and caller's ordinary transactions after releasing the lock.
   const releaseLock = takeMigrationLock(stateDir);
   let db;
+  let failure;
   try {
     db = openDatabase(dbPath);
     const schemaVersion = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
@@ -746,28 +780,37 @@ function initializeStoreLocked(stateDir, dbPath) {
       initializeStore(db, stateDir, null);
       fs.chmodSync(dbPath, 0o600);
     }
-  } finally {
-    db?.close();
+    const committedVersion = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
+    if (committedVersion !== STATE_VERSION) throw new Error(`State database has no supported committed schema version (${committedVersion}).`);
+  } catch (error) {
+    failure = error;
+  }
+  try {
     releaseLock();
+  } catch (error) {
+    failure ??= error;
+  }
+  if (failure) {
+    try { db?.close(); } catch {}
+    throw failure;
+  }
+  try {
+    const integrity = db.prepare("PRAGMA quick_check").get()?.quick_check;
+    if (integrity !== "ok") {
+      throw new Error(`State database integrity check failed (${integrity ?? "unknown"}); refusing to continue.`);
+    }
+    return db;
+  } catch (error) {
+    try { db.close(); } catch {}
+    throw error;
   }
 }
 
 function openStoreDir(stateDir) {
   ensurePrivateStateDir(stateDir);
   const dbPath = statePathForDir(stateDir);
-  if (!verifyStorePath(dbPath)) initializeStoreLocked(stateDir, dbPath);
-  let db = openDatabase(dbPath);
+  let db = openInitializedDatabase(stateDir, dbPath);
   try {
-    const schemaVersion = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
-    if (schemaVersion === 0) {
-      db.close();
-      db = null;
-      initializeStoreLocked(stateDir, dbPath);
-      db = openDatabase(dbPath);
-    }
-    if (schemaVersion > STATE_VERSION) throw new Error(`State database version ${schemaVersion} is newer than this plugin supports.`);
-    const committedVersion = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
-    if (committedVersion !== STATE_VERSION) throw new Error(`State database has no supported committed schema version (${committedVersion}).`);
     if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal") throw new Error("State database is not in WAL mode; refusing to continue.");
     db.exec("CREATE TABLE IF NOT EXISTS log_cleanup_intents (job_id TEXT PRIMARY KEY, path TEXT NOT NULL)");
     db.exec(`CREATE TABLE IF NOT EXISTS legacy_cleanup_receipts (

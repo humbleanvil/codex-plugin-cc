@@ -227,6 +227,28 @@ test("provider skill routes canonical repository guidance to Claude and Codex ro
   assert.match(roles.sharedInstructions, /read the exact canonical repository instruction and skill paths supplied with the task/i);
 });
 
+test("Claude role routing uses scoped native IDs when same-named local agents collide", () => {
+  const skill = read("skills/development-lead/SKILL.md");
+  const roles = Object.keys(JSON.parse(read("roles/registry.json")).profiles);
+  const discoveredAgents = new Set([...roles, ...roles.map((id) => `codex:${id}`)]);
+  for (const id of roles) {
+    const scopedId = `codex:${id}`;
+    assert.equal(discoveredAgents.has(id), true, `fixture must include same-named local agent ${id}`);
+    assert.equal(discoveredAgents.has(scopedId), true, `fixture must include packaged agent ${scopedId}`);
+    assert.ok(skill.includes(`\`${scopedId}\``), `lead routing must select exact native id ${scopedId}`);
+  }
+  assert.match(skill, /stop if a required `codex:<id>` is unavailable or ambiguous/i);
+  assert.match(skill, /never substitute a bare same-named local agent/i);
+  assert.match(skill, /Codex bridge `profile` field whose value is/i);
+  assert.match(skill, /do not have `WebSearch` or `WebFetch`/i);
+  assert.match(skill, /lead or a provider with read-only web access must gather/i);
+  for (const id of ["architect", "researcher"]) {
+    const source = read(`agents/${id}.md`);
+    assert.match(source, /tools: Read, Glob, Grep/);
+    assert.doesNotMatch(source, /tools:.*WebSearch|tools:.*WebFetch/);
+  }
+});
+
 test("development-lead recovery guide resolves from a plugin-only skill package", (t) => {
   const skillRoot = path.join(PLUGIN_ROOT, "skills", "development-lead");
   const skill = fs.readFileSync(path.join(skillRoot, "SKILL.md"), "utf8");
