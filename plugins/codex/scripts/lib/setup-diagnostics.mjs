@@ -65,7 +65,8 @@ function inspectProjectFile(root, entry) {
   try {
     const text = fs.readFileSync(realPath, "utf8");
     if (entry.kind === "codex-toml") {
-      return result("observed", summarizeCodexConfig(text));
+      const summary = summarizeCodexConfig(text);
+      return summary ? result("observed", summary) : result("unsupported");
     }
     const parsed = JSON.parse(text);
     const summary = summarizeJsonConfig(parsed, entry.kind);
@@ -110,24 +111,45 @@ function summarizeJsonConfig(config, kind) {
 
 function summarizeCodexConfig(text) {
   const bridgeEntries = [];
-  let section = "";
+  let section = null;
   let model = null;
   let effort = null;
+  const seenFields = new Set();
+  const seenTables = new Set();
   for (const line of text.split(/\r?\n/)) {
-    const table = line.match(/^\s*\[\s*([A-Za-z0-9_.-]+)\s*\]\s*(?:#.*)?$/);
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const table = trimmed.match(/^\[\s*([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)\s*\]\s*(?:#.*)?$/);
     if (table) {
       section = table[1];
-      const mcp = section.match(/^mcp_servers\.([A-Za-z0-9_.-]+)$/i);
+      const mcp = section.match(/^mcp_servers\.([A-Za-z0-9_-]+)$/i);
+      if (section !== "mcp_servers" && !mcp) return null;
+      if (seenTables.has(section)) return null;
+      seenTables.add(section);
       if (mcp && /^(bridge|codex(?:-bridge)?)$/i.test(mcp[1])) bridgeEntries.push(mcp[1]);
       continue;
     }
-    if (section) continue;
-    const field = line.match(/^\s*(model|model_reasoning_effort)\s*=\s*["']([A-Za-z0-9._:-]{1,128})["']\s*(?:#.*)?$/);
-    if (!field) continue;
-    if (field[1] === "model") model = field[2];
-    else effort = field[2];
+    if (trimmed.startsWith("[")) return null;
+    const assignment = trimmed.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
+    if (!assignment) return null;
+    const [, key, value] = assignment;
+    if (section === null && (key === "model" || key === "model_reasoning_effort")) {
+      if (seenFields.has(key)) return null;
+      seenFields.add(key);
+      const scalar = value.match(/^(?:"([A-Za-z0-9._:-]{1,128})"|'([A-Za-z0-9._:-]{1,128})')(?:\s+#.*)?$/);
+      if (!scalar) return null;
+      const configured = scalar[1] ?? scalar[2];
+      if (key === "model") model = configured;
+      else effort = configured;
+      continue;
+    }
+    if (!isSimpleTomlScalar(value)) return null;
   }
   return { bridgeEntries, configuredModel: model, configuredEffort: effort };
+}
+
+function isSimpleTomlScalar(value) {
+  return /^(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|true|false|-?[0-9]+(?:\.[0-9]+)?)(?:\s+#.*)?$/.test(value);
 }
 
 function versionCompatibility(observed, expected) {
@@ -230,8 +252,6 @@ export function buildReadOnlySetupDiagnostic(cwd, env = process.env) {
   if (codexAppServer === "missing") conflicts.push("codex-app-server-unavailable");
   if (codexAppServer === "unknown") conflicts.push("codex-app-server-compatibility-unknown");
   if (modelSelection.compatibility.startsWith("unsupported")) conflicts.push("project-model-selection-incompatible");
-  if (projectFiles.some((entry) => entry.status === "unsupported" || entry.status === "unknown")) conflicts.push("project-metadata-incomplete");
-
   const incomplete = claudeCompatibility === "unknown" || codexCompatibility === "unknown" || codexAppServer === "unknown" ||
     projectFiles.some((entry) => entry.status === "unsupported" || entry.status === "unknown") ||
     modelSelection.effective === "unknown";

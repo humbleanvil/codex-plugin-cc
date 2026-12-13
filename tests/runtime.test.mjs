@@ -17,6 +17,7 @@ import {
 } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { readNativeTerminalTurn, steerAppServerTurn } from "../plugins/codex/scripts/lib/codex.mjs";
+import { resolveCancelableJob } from "../plugins/codex/scripts/lib/job-control.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 import {
   beginBrokerStartup,
@@ -2111,6 +2112,45 @@ test("cancel without a job id ignores active jobs from other Claude sessions", (
 
   const state = loadStateAt(workspace, stateDir);
   assert.equal(state.jobs[0].status, "running");
+});
+
+test("default cancel selection uses native Claude session before stale companion session", () => {
+  const workspace = makeTempDir();
+  const stateDir = makeTempDir("codex-plugin-state-");
+  initRuntimeRepo(workspace);
+  seedStateFromJsonAt(workspace, JSON.stringify({
+    version: 1,
+    config: { stopReviewGate: false },
+    jobs: [
+      {
+        id: "task-native-session",
+        status: "running",
+        title: "Native session task",
+        jobClass: "task",
+        sessionId: "session-native",
+        updatedAt: new Date().toISOString()
+      },
+      {
+        id: "task-stale-session",
+        status: "running",
+        title: "Stale companion task",
+        jobClass: "task",
+        sessionId: "session-stale",
+        updatedAt: new Date().toISOString()
+      }
+    ]
+  }), stateDir);
+  const env = {
+    CLAUDE_CODE_SESSION_ID: "session-native",
+    CODEX_COMPANION_SESSION_ID: "session-stale"
+  };
+
+  const selected = withStateDir(stateDir, () => resolveCancelableJob(workspace, "", { env }));
+  const explicit = withStateDir(stateDir, () => resolveCancelableJob(workspace, "task-stale-session", { env }));
+  assert.equal(selected.job.id, "task-native-session");
+  assert.equal(explicit.job.id, "task-stale-session");
+  const state = loadStateAt(workspace, stateDir);
+  assert.deepEqual(state.jobs.map((job) => job.status), ["running", "running"]);
 });
 
 test("cancel with a job id can still target an active job from another Claude session", () => {

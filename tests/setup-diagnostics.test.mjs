@@ -158,7 +158,10 @@ test("read-only setup diagnostic marks unsupported host and metadata unknown wit
   assert.equal(report.hosts.claude.compatibility, "unqualified");
   assert.equal(report.hosts.codex.compatibility, "unqualified");
   assert.equal(report.projectMetadata.sources.find((source) => source.id === "claude-settings").status, "unsupported");
-  assert.ok(report.conflicts.includes("project-metadata-incomplete"));
+  assert.equal(report.conflicts.includes("claude-version-unqualified"), true);
+  assert.equal(report.conflicts.includes("codex-version-unqualified"), true);
+  assert.equal(report.conflicts.includes("project-metadata-incomplete"), false);
+  assert.equal(report.conflicts.includes("project-model-selection-incompatible"), false);
   assert.equal(result.stdout.includes("SECRET_DIAGNOSTIC_TOKEN"), false);
 
   const failed = makeDiagnosticFixture({ failCommands: true });
@@ -169,6 +172,40 @@ test("read-only setup diagnostic marks unsupported host and metadata unknown wit
   assert.equal(failedReport.hosts.claude.compatibility, "unknown");
   assert.equal(failedReport.hosts.codex.compatibility, "unknown");
   assert.equal(failedResult.stdout.includes("SECRET_DIAGNOSTIC_TOKEN"), false);
+});
+
+test("Codex TOML diagnostic only interprets supported top-level scalar syntax", (t) => {
+  const supported = makeDiagnosticFixture();
+  cleanupFixture(t, supported);
+  fs.mkdirSync(path.join(supported.root, ".codex"), { recursive: true });
+  fs.writeFileSync(path.join(supported.root, ".codex", "config.toml"), 'model = "gpt-6.2-sol"\nmodel_reasoning_effort = "high"\n');
+  const supportedResult = runDiagnostic(supported);
+  assert.equal(supportedResult.status, 0, supportedResult.stderr);
+  const supportedReport = JSON.parse(supportedResult.stdout);
+  assert.equal(supportedReport.projectMetadata.sources.find((source) => source.id === "codex-config").status, "observed");
+  assert.deepEqual(supportedReport.projectMetadata.modelSelection.configured, { model: "gpt-6.2-sol", effort: "high" });
+  assert.equal(supportedReport.projectMetadata.modelSelection.compatibility, "compatible-with-packaged-catalog");
+  assert.equal(supportedReport.conflicts.includes("project-model-selection-incompatible"), false);
+
+  const unsupportedConfigs = [
+    '[profiles."unused"]\nmodel = "gpt-99-unused"\n',
+    'model = """gpt-99-unused\n"""\n',
+    'model = "gpt-99-unused"\nthis is malformed\n'
+  ];
+  for (const [index, toml] of unsupportedConfigs.entries()) {
+    const fixture = makeDiagnosticFixture();
+    cleanupFixture(t, fixture);
+    fs.mkdirSync(path.join(fixture.root, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(fixture.root, ".codex", "config.toml"), toml);
+    const result = runDiagnostic(fixture);
+    assert.equal(result.status, 0, result.stderr);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.projectMetadata.sources.find((source) => source.id === "codex-config").status, "unsupported", `fixture ${index}`);
+    assert.equal(report.projectMetadata.modelSelection.source, "not-observed", `fixture ${index}`);
+    assert.equal(report.projectMetadata.modelSelection.compatibility, "unknown", `fixture ${index}`);
+    assert.equal(report.status, "incomplete", `fixture ${index}`);
+    assert.equal(report.conflicts.includes("project-model-selection-incompatible"), false, `fixture ${index}`);
+  }
 });
 
 test("read-only diagnostic refuses simultaneous review-gate mutation flags", (t) => {

@@ -3,6 +3,7 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import { makeTempDir } from "./helpers.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ROOT = path.join(ROOT, "plugins", "codex");
@@ -224,6 +225,28 @@ test("provider skill routes canonical repository guidance to Claude and Codex ro
   assert.match(roleSource, /roleRegistry\.sharedInstructions/);
   assert.match(roles.sharedInstructions, /Claude-loaded instructions and skills do not transfer to Codex/i);
   assert.match(roles.sharedInstructions, /read the exact canonical repository instruction and skill paths supplied with the task/i);
+});
+
+test("development-lead recovery guide resolves from a plugin-only skill package", (t) => {
+  const skillRoot = path.join(PLUGIN_ROOT, "skills", "development-lead");
+  const skill = fs.readFileSync(path.join(skillRoot, "SKILL.md"), "utf8");
+  const packageRoot = makeTempDir("codex-skill-only-package-");
+  t.after(() => fs.rmSync(packageRoot, { recursive: true, force: true }));
+  const installedSkillRoot = path.join(packageRoot, "skills", "development-lead");
+  fs.mkdirSync(path.dirname(installedSkillRoot), { recursive: true });
+  fs.cpSync(skillRoot, installedSkillRoot, { recursive: true });
+
+  const reference = skill.match(/\[bridge recovery and upgrade procedure\]\(([^)]+)\)/i)?.[1];
+  assert.equal(reference, "references/bridge-recovery-upgrades.md");
+  assert.equal(skill.includes("../../../README.md"), false);
+  const guidePath = path.resolve(installedSkillRoot, reference);
+  assert.equal(fs.existsSync(guidePath), true);
+  assert.equal(fs.existsSync(path.join(packageRoot, "README.md")), false);
+  const guide = fs.readFileSync(guidePath, "utf8");
+  assert.match(guide, /result_page/);
+  assert.match(guide, /sourceToken/);
+  assert.match(guide, /unknown outcome/i);
+  assert.match(guide, /roll back to v1\.3/i);
 });
 
 test("hooks keep session detach, compaction recovery and stop gating enabled", () => {
