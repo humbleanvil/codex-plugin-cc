@@ -3,7 +3,8 @@
 ## 1.4.0
 
 - Package versioned Claude and Codex delegation roles with exact instruction provenance and explicit model defaults.
-- Add a Claude lead skill for bounded delegation and result handoff.
+- Consolidate Claude lead, result handoff, and explicit manual fallback guidance in `codex:development-lead`; remove duplicated helper and model-specific prompt skills.
+- Require packaged roles to read exact repository instruction and skill paths supplied with the task.
 - Preserve legacy role rows without retroactive profile qualification and document same-fork upgrade and rollback.
 
 ## 1.0.0

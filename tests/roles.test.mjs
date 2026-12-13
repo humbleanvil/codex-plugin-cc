@@ -16,6 +16,7 @@ test("versioned role defaults match generated Claude adapters and pinned Codex c
   for (const [id, profile] of Object.entries(roleRegistry.profiles)) {
     const adapter = fs.readFileSync(path.join(ROOT, "plugins/codex/agents", `${id}.md`), "utf8");
     assert.equal(adapter, generatedClaudeAgent(id));
+    assert.match(adapter, /read the exact canonical repository instruction and skill paths supplied with the task/i);
     assert.ok(roleRegistry.codexModels[profile.codex.model]);
     assert.ok(roleRegistry.codexModels[profile.codex.model].includes(profile.codex.effort));
     assert.match(profile.revision, /^\d+\.\d+\.\d+$/);
@@ -37,6 +38,8 @@ test("packaged profile resolution honors explicit supported choices and rejects 
   assert.equal(Object.hasOwn(defaulted.fingerprintRequest, "model"), false);
   assert.equal(Object.hasOwn(defaulted.fingerprintRequest, "effort"), false);
   assert.equal(defaulted.selection.resolved.modelSource, "profile-default");
+  assert.match(defaulted.instructions, /Claude-loaded instructions and skills do not transfer to Codex/i);
+  assert.equal(defaulted.roleProfile.revision, "1.1.0");
   assert.equal(defaulted.fingerprintRequest.profile, "reviewer");
   assert.equal(defaulted.roleProfile.packageVersion, "1.4.0");
 

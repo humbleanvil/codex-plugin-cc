@@ -30,6 +30,10 @@ export function fingerprintRequest(input) {
   };
 }
 
+function packagedInstructions(profileId, profile) {
+  return `Packaged role: ${profileId}\nRole revision: ${profile.revision}\n\n${profile.instructions}\n\n${roleRegistry.sharedInstructions}`;
+}
+
 export function resolveDelegatedRole(input) {
   const role = String(input.role ?? "");
   if (input.profile !== undefined) {
@@ -49,7 +53,7 @@ export function resolveDelegatedRole(input) {
     if (effort !== undefined && !supportedEfforts.includes(effort)) {
       throw new Error(`Codex model "${model}" does not support reasoning effort "${effort}" in the pinned ${roleRegistry.codexCliVersion} profile catalog.`);
     }
-    const instructions = `Packaged role: ${profileId}\nRole revision: ${profile.revision}\n\n${profile.instructions}`;
+    const instructions = packagedInstructions(profileId, profile);
     const instructionsSha256 = createHash("sha256").update(instructions).digest("hex");
     const modelSource = input.model === undefined ? "profile-default" : "request";
     const effortSource = input.effort === undefined ? "profile-default" : "request";
@@ -131,6 +135,8 @@ export function generatedClaudeAgent(profileId) {
     `Packaged role ${profileId} revision ${profile.revision}.`,
     "",
     profile.instructions,
+    "",
+    roleRegistry.sharedInstructions,
     ""
   ].join("\n");
 }

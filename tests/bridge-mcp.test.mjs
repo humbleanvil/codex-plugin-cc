@@ -196,11 +196,16 @@ test("packaged role defaults, instruction provenance, and exact resume survive t
   lifecycle("SessionStart");
   grant();
   const client = await connect();
+  const guidancePaths = [path.join(repo, "AGENTS.md"), path.join(repo, ".agents/skills/fixture/SKILL.md")];
+  fs.mkdirSync(path.dirname(guidancePaths[1]), { recursive: true });
+  fs.writeFileSync(guidancePaths[0], "# Fixture repository rules\n");
+  fs.writeFileSync(guidancePaths[1], "# Fixture skill\n");
+  const prompt = `Inspect the fixture source.\n\nRepository guidance to read:\n${guidancePaths.map(p => `- ${p}`).join("\n")}`;
   const first = await data(client, "start", start(repo, {
-    requestId: "packaged-researcher", profile: "researcher", prompt: "Inspect the fixture source."
+    requestId: "packaged-researcher", profile: "researcher", prompt
   }));
   assert.equal(first.roleProfile.id, "researcher");
-  assert.equal(first.roleProfile.revision, "1.0.0");
+  assert.equal(first.roleProfile.revision, "1.1.0");
   assert.match(first.roleProfile.instructionsSha256, /^[a-f0-9]{64}$/);
   assert.equal(first.selection.resolved.model, "gpt-6-luna");
   assert.equal(first.selection.resolved.effort, "low");
@@ -210,6 +215,9 @@ test("packaged role defaults, instruction provenance, and exact resume survive t
   const nativeFirst = JSON.parse(fs.readFileSync(fakeStateFile, "utf8"));
   assert.equal(nativeFirst.lastThreadStart.model, "gpt-6-luna");
   assert.match(nativeFirst.lastThreadStart.developerInstructions, /Packaged role: researcher/);
+  assert.match(nativeFirst.lastThreadStart.developerInstructions, /read the exact canonical repository instruction and skill paths supplied with the task/i);
+  assert.match(nativeFirst.lastTurnStart.prompt, /Repository guidance to read:/);
+  for (const guidancePath of guidancePaths) assert.ok(nativeFirst.lastTurnStart.prompt.includes(guidancePath));
   assert.equal(nativeFirst.lastThreadStart.sandbox, "read-only");
   assert.equal(nativeFirst.lastThreadStart.approvalPolicy, "never");
   assert.equal(nativeFirst.lastTurnStart.model, "gpt-6-luna");

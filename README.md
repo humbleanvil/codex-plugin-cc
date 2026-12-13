@@ -10,7 +10,7 @@ they already have.
 ## What You Get
 
 - The `bridge` MCP server for normal direct structured delegation and independent reviews
-- `/codex:delegate` to guide the main conversation as lead for bounded planning, delegation, result review, and handoff
+- `/codex:development-lead` to guide the main conversation through direct work, bounded delegation, result review, and handoff
 - `/codex:review` for a normal read-only Codex review
 - `/codex:adversarial-review` for a steerable challenge review
 - `/codex:rescue`, `/codex:transfer`, `/codex:status`, `/codex:result`, and `/codex:cancel` to delegate work, hand off sessions, and manage background jobs
@@ -108,7 +108,7 @@ If Codex is installed but not logged in yet, run:
 
 After install, you should see:
 
-- the slash commands listed below, including `/codex:delegate`
+- the native `/codex:development-lead` skill and slash commands listed below
 - the packaged `architect`, `implementer`, `researcher`, `investigator`, and `reviewer` subagents in `/agents`
 
 ## Normal structured workflow
@@ -120,7 +120,7 @@ and optional supported model/effort selection. Use the same job ID with `wait`, 
 and `ack`. The [structured delegation guide](#structured-delegation) documents
 grants, recovery, permission profiles, and exact resume behavior.
 
-Use the main-conversation `/codex:delegate` skill to decide whether work is
+Use the main-conversation `/codex:development-lead` skill to decide whether work is
 authorized, whether the lead can do it directly, and what bounded outcome to
 delegate. It does not create authorization. Packaged roles are `architect`,
 `implementer`, `researcher`, `investigator`, and `reviewer`. Select one with the

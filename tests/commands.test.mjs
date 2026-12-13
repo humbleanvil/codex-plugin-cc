@@ -88,7 +88,8 @@ test("rescue command absorbs continue semantics", () => {
   const rescue = read("commands/rescue.md");
   const agent = read("agents/codex-rescue.md");
   const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
-  const runtimeSkill = read("skills/codex-cli-runtime/SKILL.md");
+  const leadSkill = read("skills/development-lead/SKILL.md");
+  const manualFallback = read("skills/development-lead/references/manual-cli-fallback.md");
 
   assert.match(rescue, /The final user-visible response must be Codex's output verbatim/i);
   assert.match(rescue, /allowed-tools:\s*Bash\(node:\*\),\s*AskUserQuestion,\s*Agent/);
@@ -144,30 +145,26 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(agent, /If the user asks for a concrete model name such as `gpt-5\.4-mini`, pass it through with `--model`/i);
   assert.match(agent, /Return the stdout of the `codex-companion` command exactly as-is/i);
   assert.match(agent, /If the Bash call fails or Codex cannot be invoked, return nothing/i);
-  assert.match(agent, /gpt-5-4-prompting/);
-  assert.match(agent, /only to tighten the user's request into a better Codex prompt/i);
-  assert.match(agent, /Do not use that skill to inspect the repository, reason through the problem yourself, draft a solution, or do any independent work/i);
-  assert.match(runtimeSkill, /only job is to invoke `task` once and return that stdout unchanged/i);
-  assert.match(runtimeSkill, /Do not call `setup`, `review`, `adversarial-review`, `status`, `result`, or `cancel`/i);
-  assert.match(runtimeSkill, /use the `gpt-5-4-prompting` skill to rewrite the user's request into a tighter Codex prompt/i);
-  assert.match(runtimeSkill, /That prompt drafting is the only Claude-side work allowed/i);
-  assert.match(runtimeSkill, /Add `--write` only when the user explicitly requests implementation or file changes/i);
-  assert.match(runtimeSkill, /Without explicit `--resume`, use a fresh `task` run/i);
-  assert.doesNotMatch(runtimeSkill, /task --resume-last.*keep going|resume.*apply the top fix/i);
-  assert.match(runtimeSkill, /Leave `--effort` unset unless the user explicitly requests a specific effort/i);
-  assert.match(runtimeSkill, /Leave model unset by default/i);
-  assert.match(runtimeSkill, /Map `spark` to `--model gpt-5\.3-codex-spark`/i);
-  assert.match(runtimeSkill, /If the forwarded request includes `--background` or `--wait`, treat that as Claude-side execution control only/i);
-  assert.match(runtimeSkill, /Strip it before calling `task`/i);
-  assert.match(runtimeSkill, /`--effort`: accepted values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`/i);
-  assert.match(runtimeSkill, /Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own/i);
-  assert.match(runtimeSkill, /If the Bash call fails or Codex cannot be invoked, return nothing/i);
+  assert.doesNotMatch(agent, /^skills:/m);
+  assert.doesNotMatch(agent, /codex-cli-runtime|gpt-5-4-prompting/);
+  assert.match(leadSkill, /^name: development-lead$/m);
+  assert.match(leadSkill, /Read its root `AGENTS\.md` and `CLAUDE\.md`/);
+  assert.match(leadSkill, /exact absolute paths/);
+  assert.match(leadSkill, /separate Codex process does not inherit Claude's loaded conversation, instructions, or skills/i);
+  assert.match(leadSkill, /manual CLI fallback procedure/);
+  assert.match(leadSkill, /Acknowledge only after preserving the available output/i);
+  assert.match(leadSkill, /output completeness and provenance distinct from review qualification/i);
+  assert.match(manualFallback, /codex-companion\.mjs" task/);
+  assert.match(manualFallback, /`--resume` means `task --resume-last`/);
+  assert.match(manualFallback, /`--write` is forwarded only for an explicit request/i);
+  assert.match(manualFallback, /returns that command's stdout unchanged/i);
   assert.match(readme, /`codex:codex-rescue` subagent/i);
   assert.match(readme, /if you do not pass `--model` or `--effort`, Codex chooses its own defaults/i);
   assert.match(readme, /--model gpt-5\.4-mini --effort medium/i);
   assert.match(readme, /`spark`, the plugin maps that to `gpt-5\.3-codex-spark`/i);
   assert.match(readme, /continue a previous Codex task/i);
   assert.match(readme, /Manual compatibility route that hands an explicitly requested task/i);
+  assert.match(readme, /`\/codex:development-lead`/);
   assert.match(readme, /Result selection evidence distinguishes caller requests/i);
   assert.match(readme, /## Normal structured workflow/);
   assert.match(readme, /## Manual slash-command quickstart/);
@@ -194,13 +191,17 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(readme, /### `\/codex:status`/);
   assert.match(readme, /### `\/codex:result`/);
   assert.match(readme, /### `\/codex:cancel`/);
+  assert.doesNotMatch(readme, /\/codex:delegate/);
+  for (const retired of ["delegate", "codex-cli-runtime", "gpt-5-4-prompting", "codex-result-handling"]) {
+    assert.equal(fs.existsSync(path.join(PLUGIN_ROOT, "skills", retired, "SKILL.md")), false, `${retired} skill retired`);
+  }
 });
 
 test("transfer, result, and cancel commands are exposed as deterministic runtime entrypoints", () => {
   const transfer = read("commands/transfer.md");
   const result = read("commands/result.md");
   const cancel = read("commands/cancel.md");
-  const resultHandling = read("skills/codex-result-handling/SKILL.md");
+  const leadSkill = read("skills/development-lead/SKILL.md");
 
   assert.match(transfer, /disable-model-invocation:\s*true/);
   assert.match(transfer, /codex-companion\.mjs" transfer "\$ARGUMENTS"/);
@@ -209,23 +210,20 @@ test("transfer, result, and cancel commands are exposed as deterministic runtime
   assert.match(result, /codex-companion\.mjs" result "\$ARGUMENTS"/);
   assert.match(cancel, /disable-model-invocation:\s*true/);
   assert.match(cancel, /codex-companion\.mjs" cancel "\$ARGUMENTS"/);
-  assert.match(resultHandling, /do not turn a failed or incomplete Codex run into a Claude-side implementation attempt/i);
-  assert.match(resultHandling, /if Codex was never successfully invoked, do not generate a substitute answer at all/i);
+  assert.match(leadSkill, /If Codex did not run, or returned incomplete or malformed output, report that state instead of inventing a substitute result/i);
+  assert.match(leadSkill, /Acknowledge only after preserving the available output/i);
 });
 
-test("internal docs use task terminology for rescue runs", () => {
-  const runtimeSkill = read("skills/codex-cli-runtime/SKILL.md");
-  const promptingSkill = read("skills/gpt-5-4-prompting/SKILL.md");
-  const promptRecipes = read("skills/gpt-5-4-prompting/references/codex-prompt-recipes.md");
-
-  assert.match(runtimeSkill, /codex-companion\.mjs" task "<raw arguments>"/);
-  assert.match(runtimeSkill, /Use `task` for every rescue request/i);
-  assert.match(runtimeSkill, /task --resume-last/i);
-  assert.match(promptingSkill, /Use `task` when the task is diagnosis/i);
-  assert.match(promptRecipes, /Codex task prompts/i);
-  assert.match(promptRecipes, /Use these as starting templates for Codex task prompts/i);
-  assert.match(promptRecipes, /## Diagnosis/);
-  assert.match(promptRecipes, /## Narrow Fix/);
+test("provider skill routes canonical repository guidance to Claude and Codex roles", () => {
+  const leadSkill = read("skills/development-lead/SKILL.md");
+  const roles = JSON.parse(read("roles/registry.json"));
+  const roleSource = fs.readFileSync(path.join(PLUGIN_ROOT, "scripts/lib/role-profiles.mjs"), "utf8");
+  assert.match(leadSkill, /\.agents\/skills\//);
+  assert.match(leadSkill, /\.claude\/skills\//);
+  assert.match(leadSkill, /exact absolute paths/);
+  assert.match(roleSource, /roleRegistry\.sharedInstructions/);
+  assert.match(roles.sharedInstructions, /Claude-loaded instructions and skills do not transfer to Codex/i);
+  assert.match(roles.sharedInstructions, /read the exact canonical repository instruction and skill paths supplied with the task/i);
 });
 
 test("hooks keep session detach, compaction recovery and stop gating enabled", () => {
