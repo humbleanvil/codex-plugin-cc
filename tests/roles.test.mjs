@@ -50,9 +50,16 @@ test("packaged profile resolution honors explicit supported choices and rejects 
   assert.equal(explicit.fingerprintRequest.model, "gpt-6.1-sol");
   assert.equal(explicit.fingerprintRequest.effort, "medium");
   assert.throws(() => resolveDelegatedRole({ ...common, model: "gpt-99-unknown" }), /Unsupported Codex model/);
+  for (const model of ["constructor", "toString"]) {
+    assert.throws(() => resolveDelegatedRole({ ...common, model }), /Unsupported Codex model/);
+  }
   assert.throws(() => resolveDelegatedRole({ ...common, model: "gpt-6-luna", effort: "ultra" }), /does not support reasoning effort/);
   assert.throws(() => resolveDelegatedRole({ ...common, permissionProfile: "workspace-write" }), /does not allow/);
   assert.throws(() => resolveDelegatedRole({ ...common, profile: "missing" }), /Unknown packaged role profile/);
+  for (const profile of ["constructor", "toString"]) {
+    assert.throws(() => resolveDelegatedRole({ ...common, profile }), /Unknown packaged role profile/);
+    assert.throws(() => generatedClaudeAgent(profile), /Unknown packaged role/);
+  }
 
   for (const role of ["reviewer", "architect", "implementer", "arbitrary:old-label"]) {
     const legacy = resolveDelegatedRole({ role, permissionProfile: role === "reviewer" ? "read-only" : "workspace-write" });

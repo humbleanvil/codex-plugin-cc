@@ -25,6 +25,8 @@ import {
   } from "./lib/codex.mjs";
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { validatePersistedRole } from "./lib/role-profiles.mjs";
+import { resolveSessionId } from "./lib/session-identity.mjs";
+import { buildReadOnlySetupDiagnostic } from "./lib/setup-diagnostics.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { collectReviewContext, ensureGitRepository, resolveReviewTarget } from "./lib/git.mjs";
 import { binaryAvailable, runCommandChecked } from "./lib/process.mjs";
@@ -69,6 +71,7 @@ import {
   renderCancelReport,
   renderJobStatusReport,
   renderSetupReport,
+  renderSetupDiagnosticReport,
   renderStatusReport,
   renderTaskResult
 } from "./lib/render.mjs";
@@ -85,7 +88,7 @@ function printUsage() {
   console.log(
     [
       "Usage:",
-      "  node scripts/codex-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
+      "  node scripts/codex-companion.mjs setup [--diagnose] [--enable-review-gate|--disable-review-gate] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
       "  node scripts/codex-companion.mjs task [--background] [--write] [--task-key <id>] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
@@ -227,14 +230,24 @@ async function buildSetupReport(cwd, actionsTaken = []) {
 async function handleSetup(argv) {
   const { options } = parseCommandInput(argv, {
     valueOptions: ["cwd"],
-    booleanOptions: ["json", "enable-review-gate", "disable-review-gate"]
+    booleanOptions: ["json", "diagnose", "enable-review-gate", "disable-review-gate"]
   });
 
   if (options["enable-review-gate"] && options["disable-review-gate"]) {
     throw new Error("Choose either --enable-review-gate or --disable-review-gate.");
   }
 
+  if (options.diagnose && (options["enable-review-gate"] || options["disable-review-gate"])) {
+    throw new Error("Read-only setup diagnostics cannot be combined with review-gate changes.");
+  }
+
   const cwd = resolveCommandCwd(options);
+  if (options.diagnose) {
+    const report = buildReadOnlySetupDiagnostic(cwd);
+    outputResult(options.json ? report : renderSetupDiagnosticReport(report), options.json);
+    return;
+  }
+
   const workspaceRoot = resolveCommandWorkspace(options);
   const actionsTaken = [];
 
@@ -304,7 +317,7 @@ function isActiveJobStatus(status) {
 }
 
 function getCurrentClaudeSessionId() {
-  return process.env.CLAUDE_CODE_SESSION_ID ?? process.env[SESSION_ID_ENV] ?? null;
+  return resolveSessionId();
 }
 
 function filterJobsForCurrentClaudeSession(jobs) {

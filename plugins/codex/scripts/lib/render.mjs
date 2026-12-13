@@ -208,6 +208,31 @@ export function renderSetupReport(report) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+export function renderSetupDiagnosticReport(report) {
+  const lines = [
+    "# Codex Setup Diagnostic (read-only)",
+    "",
+    `Status: ${report.status}`,
+    `Package: ${report.package.name} ${report.package.version} (${report.package.source})`,
+    `Claude Code: ${report.hosts.claude.version ?? report.hosts.claude.status} (${report.hosts.claude.compatibility})`,
+    `Codex CLI: ${report.hosts.codex.version ?? report.hosts.codex.status} (${report.hosts.codex.compatibility})`,
+    `Packaged roles: ${report.package.profileDefaults.map((profile) => `${profile.id}=${profile.model}/${profile.effort}`).join(", ")}`,
+    `Packaged skills: ${report.package.skills.join(", ") || "none discovered"}`,
+    `Project metadata: ${report.projectMetadata.sources.map((source) => `${source.id}=${source.status}(plugins:${source.pluginDeclarations ?? "unknown"},marketplaces:${source.marketplaceDeclarations ?? "unknown"},claude-bridge:${source.claudeBridgeDeclarations ?? "unknown"},codex-bridge:${source.codexBridgeDeclarations ?? "unknown"})`).join(", ")}`,
+    `Native plugin registrations: ${report.nativeRegistrations.status}`,
+    `State: ${report.state.location.status}; opened=${report.state.opened}; session identity=${report.state.sessionIdentity.status}; profile/workspace/session ownership=${report.state.profileMatch}/${report.state.workspaceRegistration}/${report.state.sessionOwner}`,
+    "",
+    "Unknown means the host interface was not safely queried; effective model, permissions and merged configuration remain unknown."
+  ];
+  if (report.conflicts.length) {
+    lines.push("", "Conflicts:", ...report.conflicts.map((conflict) => `- ${conflict}`));
+  }
+  if (report.nextSteps.length) {
+    lines.push("", "Next steps:", ...report.nextSteps.map((step) => `- ${step}`));
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 export function renderReviewResult(parsedResult, meta) {
   if (!parsedResult.parsed) {
     const lines = [

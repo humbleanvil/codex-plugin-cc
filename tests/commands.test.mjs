@@ -239,12 +239,18 @@ test("setup command can offer Codex install and still points users to codex logi
   const setup = read("commands/setup.md");
   const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
 
-  assert.match(setup, /argument-hint:\s*'\[--enable-review-gate\|--disable-review-gate\]'/);
+  assert.match(setup, /argument-hint:\s*'\[--diagnose\|--enable-review-gate\|--disable-review-gate\]'/);
+  assert.match(setup, /If the arguments contain `--diagnose`/);
+  assert.match(setup, /Do not offer installation, sign-in, review-gate changes/);
+  assert.match(setup, /setup --diagnose --json \$ARGUMENTS/);
   assert.match(setup, /AskUserQuestion/);
   assert.match(setup, /npm install -g @openai\/codex/);
   assert.match(setup, /codex-companion\.mjs" setup --json \$ARGUMENTS/);
   assert.match(readme, /!codex login/);
   assert.match(readme, /offer to install Codex for you/i);
+  assert.match(readme, /\/codex:setup --diagnose/);
+  assert.match(readme, /effective model or permissions remain `UNKNOWN`/);
+  assert.match(readme, /does not run\s+those commands/);
   assert.match(readme, /\/codex:setup --enable-review-gate/);
   assert.match(readme, /\/codex:setup --disable-review-gate/);
 });

@@ -9,6 +9,7 @@ import {
   reconcileExactJob
 } from "./codex-companion.mjs";
 import { resolveDelegatedRole } from "./lib/role-profiles.mjs";
+import { resolveSessionId } from "./lib/session-identity.mjs";
 import { readNativeTerminalTurn, steerAppServerTurn } from "./lib/codex.mjs";
 import { runCommandChecked } from "./lib/process.mjs";
 import {
@@ -365,7 +366,7 @@ async function callTool(name, args) {
   const definition = toolByName.get(name);
   if (!definition) throw new InputError("Unknown tool.");
   assertArguments(definition, args);
-  const ownerSessionId = process.env.CLAUDE_CODE_SESSION_ID ?? process.env.CODEX_COMPANION_SESSION_ID;
+  const ownerSessionId = resolveSessionId();
   if (!ownerSessionId || !new RegExp(IDENTIFIER).test(ownerSessionId) || ownerSessionId.length > 128) {
     throw new InputError("Start this server from an identified Claude Code session.");
   }

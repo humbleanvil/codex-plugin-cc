@@ -94,6 +94,32 @@ After installing, run:
 
 `/codex:setup` will tell you whether Codex is ready. If Codex is missing and npm is available, it can offer to install Codex for you.
 
+For a bounded read-only project/package diagnostic, use:
+
+```bash
+/codex:setup --diagnose
+```
+
+This checks the loaded package and version, local Claude/Codex CLI version
+compatibility, selected project-level plugin/MCP/model metadata, and whether the
+exact bridge state file exists. It does not start App Server, read or migrate
+state, log in, change settings, or install software. Effective merged settings,
+installed Claude marketplace registrations, state profile/worktree/session
+ownership, and effective model or permissions remain `UNKNOWN` when the host
+does not expose them through a safe read-only interface. The report never reads
+transcripts or prints project-config contents, raw command errors, or
+credentials.
+Project declarations are counted per source; separate settings and host files
+are not presented as duplicate effective registrations because their precedence
+is not established by this check.
+
+On the pinned Claude Code 2.1.341, `claude plugin list --json` and
+`claude plugin marketplace list --json` write Claude configuration metadata,
+including when `CLAUDE_CONFIG_DIR` starts empty. The diagnostic does not run
+those commands. To confirm installed registrations, review a separately backed
+up or isolated Claude configuration and invoke those commands yourself; do not
+treat project-level declarations as proof of the active installation.
+
 If you prefer to install Codex yourself, use:
 
 ```bash
@@ -291,7 +317,21 @@ Examples:
 Checks whether Codex is installed and authenticated.
 If Codex is missing and npm is available, it can offer to install Codex for you.
 
+Pass `--diagnose` for a read-only package and project-metadata check. It never
+offers installation or changes settings. Some native registration and effective
+configuration details are intentionally reported as `UNKNOWN`; see the
+[diagnostic limits](#read-only-setup-diagnostic) below.
+
 You can also use `/codex:setup` to manage the optional review gate.
+
+#### Read-only setup diagnostic
+
+Use `/codex:setup --diagnose` to inspect bounded project and package metadata
+without opening bridge state or starting a runtime. Project settings are scoped
+inputs; the diagnostic does not claim the merged host settings. See Claude
+Code's [settings and sources](https://code.claude.com/docs/en/settings) for
+host-owned configuration behavior and the limitations above for registration
+checks.
 
 #### Enabling review gate
 

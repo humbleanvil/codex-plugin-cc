@@ -38,7 +38,7 @@ export function resolveDelegatedRole(input) {
   const role = String(input.role ?? "");
   if (input.profile !== undefined) {
     const profileId = String(input.profile);
-    const profile = roleRegistry.profiles[profileId];
+    const profile = Object.hasOwn(roleRegistry.profiles, profileId) ? roleRegistry.profiles[profileId] : undefined;
     if (!profile) throw new Error(`Unknown packaged role profile "${profileId}".`);
     if (!profile.permissions.includes(input.permissionProfile)) {
       throw new Error(`The ${profileId} role does not allow the ${input.permissionProfile} permission profile.`);
@@ -46,7 +46,7 @@ export function resolveDelegatedRole(input) {
     const model = input.model === undefined ? profile.codex.model : String(input.model).trim();
     const effort = input.effort === undefined ? profile.codex.effort : normalizedEffort(input.effort);
     if (!model) throw new Error("Model selection must not be blank.");
-    const supportedEfforts = roleRegistry.codexModels[model];
+    const supportedEfforts = Object.hasOwn(roleRegistry.codexModels, model) ? roleRegistry.codexModels[model] : undefined;
     if (!supportedEfforts) {
       throw new Error(`Unsupported Codex model "${model}" for the pinned ${roleRegistry.codexCliVersion} profile catalog.`);
     }
@@ -121,7 +121,7 @@ export function validatePersistedRole(job, request) {
 }
 
 export function generatedClaudeAgent(profileId) {
-  const profile = roleRegistry.profiles[profileId];
+  const profile = Object.hasOwn(roleRegistry.profiles, profileId) ? roleRegistry.profiles[profileId] : undefined;
   if (!profile) throw new Error(`Unknown packaged role ${profileId}.`);
   return [
     "---",
