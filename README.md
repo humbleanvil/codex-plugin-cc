@@ -359,8 +359,10 @@ permissions and Codex's native sandbox govern access outside the bridge.
   Streamed output is authoritative only when its final-answer notification
   explicitly matches the root thread and admitted turn; a full exact terminal
   items view can supply the answer when no matching notification was observed.
-  Exact native recovery bounds its request and disposes its own app-server
-  process tree after timeouts; it does not interrupt the shared broker or task.
+  Exact native recovery bounds its request and disposes its owned app-server
+  process group after timeouts on POSIX, even if the reader leader exits first.
+  Windows uses bounded process-tree termination. Recovery does not interrupt
+  the shared broker or task.
   `total` and `eof` describe the captured source;
   `completeness` separately reports whether capture/storage is complete,
   partial, or unavailable, and `output` distinguishes an empty answer from a

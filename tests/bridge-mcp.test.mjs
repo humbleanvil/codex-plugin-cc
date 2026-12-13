@@ -147,7 +147,9 @@ function fixture(t, behavior, isolatedNative = false) {
   const fakeStateFile = path.join(binDir, "fake-codex-state.json");
   return { root, repo, other, unrelated, stateDir, lifecycle, connect, grant, shutdown, env, fakeStateFile,
     nativeReadReachedFile: `${fakeStateFile}.native-read-reached`, releaseNativeReadFile: `${fakeStateFile}.release-native-read`,
-    stalledNativeReadPidFile: `${fakeStateFile}.stalled-native-read-pid` };
+    stalledNativeReadPidFile: `${fakeStateFile}.stalled-native-read-pid`,
+    nativeReaderChildReadyFile: `${fakeStateFile}.reader-child-ready`,
+    nativeReaderChildPidsFile: `${fakeStateFile}.reader-child-pids` };
 }
 
 const start = (worktree, overrides = {}) => ({
@@ -446,6 +448,62 @@ test("stalled native result recovery is bounded and leaves the task receipt and 
   assert.equal(afterResult.status, beforeResult.status);
   db.close();
   dbOpen = false;
+});
+
+test("native recovery kills an owned POSIX descendant after its reader leader exits", {
+  timeout: 20_000,
+  skip: process.platform === "win32" ? "POSIX owned process-group lifecycle" : false
+}, async (t) => {
+  const { repo, stateDir, connect, lifecycle, grant, nativeReaderChildReadyFile, nativeReaderChildPidsFile } =
+    fixture(t, "reader-leader-exits-with-child");
+  lifecycle("SessionStart");
+  grant();
+  const client = await connect();
+  const job = await data(client, "start", start(repo));
+  const done = await data(client, "wait", { jobId: job.jobId, timeoutMs: 12_000 });
+  assert.equal(done.status, "completed");
+
+  const db = new DatabaseSync(path.join(stateDir, "state.sqlite"));
+  const row = db.prepare("SELECT payload_json FROM jobs WHERE id=?").get(job.jobId);
+  const payload = JSON.parse(row.payload_json);
+  payload.resultTruncated = true;
+  db.prepare("UPDATE jobs SET payload_json=? WHERE id=?").run(JSON.stringify(payload), job.jobId);
+  db.close();
+
+  let ownedPids = [];
+  const cleanup = () => {
+    if (ownedPids.length === 0 && fs.existsSync(nativeReaderChildPidsFile)) {
+      ownedPids = fs.readFileSync(nativeReaderChildPidsFile, "utf8").trim().split(/\s+/).map(Number);
+    }
+    const [readerPid, descendantPid] = ownedPids;
+    if (Number.isInteger(readerPid) && readerPid > 0) {
+      try { process.kill(-readerPid, "SIGKILL"); } catch {}
+    }
+    if (Number.isInteger(descendantPid) && descendantPid > 0) {
+      try { process.kill(descendantPid, "SIGKILL"); } catch {}
+    }
+  };
+
+  const startedAt = Date.now();
+  const pendingPage = client.call("result_page", { jobId: job.jobId, offset: 0, limit: 32 });
+  try {
+    await waitForFile(nativeReaderChildReadyFile);
+    ownedPids = fs.readFileSync(nativeReaderChildPidsFile, "utf8").trim().split(/\s+/).map(Number);
+    assert.equal(ownedPids.length, 2);
+    for (const pid of ownedPids) assert.doesNotThrow(() => process.kill(pid, 0));
+
+    const response = await pendingPage;
+    assert.equal(response.isError, undefined, JSON.stringify(response));
+    assert.equal(response.structuredContent.completeness, "partial");
+    assert.ok(Date.now() - startedAt < 9_000, "group cleanup must stay within the native read and teardown bounds");
+    for (const pid of ownedPids) {
+      assert.throws(() => process.kill(pid, 0), (error) => error?.code === "ESRCH",
+        `owned reader process ${pid} must be gone after result recovery returns`);
+    }
+  } finally {
+    cleanup();
+    await pendingPage.catch(() => {});
+  }
 });
 
 for (const scenario of [

@@ -20,6 +20,7 @@ const fs = require("node:fs");
 const crypto = require("node:crypto");
 const path = require("node:path");
 const readline = require("node:readline");
+const { spawn } = require("node:child_process");
 
 	const STATE_PATH_BASE = ${JSON.stringify(statePath)};
 	const STATE_PATH = process.env.FAKE_CODEX_PER_WORKTREE === "1"
@@ -438,6 +439,15 @@ rl.on("line", (line) => {
       case "thread/read": {
         const thread = ensureThread(state, message.params.threadId);
         const result = buildThread(thread);
+        if (BEHAVIOR === "reader-leader-exits-with-child" && message.params.includeTurns === true) {
+          const readyPath = STATE_PATH + ".reader-child-ready";
+          const childSource = "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000);";
+          const child = spawn(process.execPath, ["-e", childSource, readyPath], { stdio: "ignore" });
+          child.unref();
+          fs.writeFileSync(STATE_PATH + ".reader-child-pids", String(process.pid) + String.fromCharCode(10) + String(child.pid));
+          process.stdin.once("end", () => process.exit(0));
+          break;
+        }
         if (BEHAVIOR === "stalled-native-read" && message.params.includeTurns === true) {
           fs.writeFileSync(STATE_PATH + ".stalled-native-read-pid", String(process.pid));
           process.on("SIGTERM", () => {});

@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import net from "node:net";
 import process from "node:process";
+import { performance } from "node:perf_hooks";
 import { spawn } from "node:child_process";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
@@ -318,14 +319,38 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     if (!proc) return;
 
     try { proc.stdin.end(); } catch {}
-    if (await this.waitForProcessClose(150)) return;
+    if (await this.waitForOwnedProcessGone(150)) return;
 
     this.signalOwnedProcess("SIGTERM");
-    if (await this.waitForProcessClose(250)) return;
+    if (await this.waitForOwnedProcessGone(250)) return;
 
     this.signalOwnedProcess("SIGKILL");
-    if (!await this.waitForProcessClose(750)) {
+    if (!await this.waitForOwnedProcessGone(1000)) {
       throw new Error("Timed out disposing the exact native Codex app-server process tree.");
+    }
+  }
+
+  async waitForOwnedProcessGone(timeoutMs) {
+    const pid = this.proc?.pid;
+    if (!Number.isInteger(pid)) return true;
+    if (process.platform === "win32") return this.waitForProcessClose(timeoutMs);
+
+    const deadline = performance.now() + timeoutMs;
+    while (this.ownedProcessGroupExists(pid)) {
+      const remainingMs = deadline - performance.now();
+      if (remainingMs <= 0) return false;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(25, remainingMs)));
+    }
+    return true;
+  }
+
+  ownedProcessGroupExists(pid) {
+    try {
+      process.kill(-pid, 0);
+      return true;
+    } catch (error) {
+      if (error?.code === "ESRCH") return false;
+      return true;
     }
   }
 
@@ -340,8 +365,9 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
 
   signalOwnedProcess(signal) {
     const pid = this.proc?.pid;
-    if (!Number.isInteger(pid) || this.processClosed) return;
+    if (!Number.isInteger(pid)) return;
     if (process.platform === "win32") {
+      if (this.processClosed) return;
       try { terminateProcessTree(pid, { timeoutMs: 750 }); } catch {}
       if (this.proc.exitCode === null && this.proc.signalCode === null) {
         try { this.proc.kill(signal); } catch {}
@@ -349,8 +375,11 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       return;
     }
     try {
-      if (this.options.boundedOwnedProcess === true) process.kill(-pid, signal);
-      else this.proc.kill(signal);
+      if (this.options.boundedOwnedProcess === true) {
+        process.kill(-pid, signal);
+      } else if (!this.processClosed) {
+        this.proc.kill(signal);
+      }
     } catch (error) {
       if (error?.code === "ESRCH") return;
       try { this.proc.kill(signal); } catch {}
