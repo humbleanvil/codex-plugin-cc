@@ -278,7 +278,7 @@ export function buildReadOnlySetupDiagnostic(cwd, env = process.env) {
         pluginDeclarations: entry.pluginEntries?.length ?? (entry.status === "missing" ? 0 : null),
         marketplaceDeclarations: entry.marketplaceEntries?.length ?? (entry.status === "missing" ? 0 : null),
         claudeBridgeDeclarations: entry.kind === "codex-toml" ? 0 : entry.bridgeEntries?.length ?? (entry.status === "missing" ? 0 : null),
-        codexBridgeDeclarations: 0
+        codexBridgeDeclarations: entry.kind !== "codex-toml" || entry.status === "missing" || entry.status === "observed" ? 0 : null
       })),
       declarationScope: "per-file-configured-facts-not-effective-registrations",
       modelSelection,

@@ -201,6 +201,7 @@ test("Codex TOML diagnostic only interprets supported top-level scalar syntax", 
     assert.equal(result.status, 0, result.stderr);
     const report = JSON.parse(result.stdout);
     assert.equal(report.projectMetadata.sources.find((source) => source.id === "codex-config").status, "unsupported", `fixture ${index}`);
+    assert.equal(report.projectMetadata.sources.find((source) => source.id === "codex-config").codexBridgeDeclarations, null, `fixture ${index}`);
     assert.equal(report.projectMetadata.modelSelection.source, "not-observed", `fixture ${index}`);
     assert.equal(report.projectMetadata.modelSelection.compatibility, "unknown", `fixture ${index}`);
     assert.equal(report.status, "incomplete", `fixture ${index}`);
