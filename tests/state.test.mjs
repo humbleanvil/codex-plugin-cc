@@ -206,12 +206,16 @@ test("fallback state resolves below the user's durable Codex data directory", ()
   delete process.env.CODEX_COMPANION_LEGACY_STATE_DIR;
   delete process.env.CODEX_COMPANION_TRUST_PROFILE;
   const workspace = makeTempDir();
+  const priorTestContext = process.env.NODE_TEST_CONTEXT;
   try {
+    // Resolving the real path is safe here: nothing below opens or writes it.
+    delete process.env.NODE_TEST_CONTEXT;
     const stateDir = resolveStateDir(workspace);
     assert.equal(stateDir.startsWith(path.join(os.homedir(), ".codex", "state", "codex-companion")), true);
     assert.equal(stateDir.startsWith(os.tmpdir()), false);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
+    if (priorTestContext != null) process.env.NODE_TEST_CONTEXT = priorTestContext;
     if (prior == null) delete process.env.CLAUDE_PLUGIN_DATA;
     else process.env.CLAUDE_PLUGIN_DATA = prior;
     if (priorStateRoot == null) delete process.env.CODEX_COMPANION_STATE_DIR;
@@ -690,11 +694,22 @@ test("corrupt SQLite state fails closed instead of returning defaults", () => {
     const stateDir = resolveStateDir(workspace);
     fs.mkdirSync(stateDir, { recursive: true });
     fs.writeFileSync(resolveStateFile(workspace), "not sqlite");
-    assert.throws(() => listJobs(workspace), /database|SQLite|file is not/i);
+    assert.throws(
+      () => listJobs(workspace),
+      (error) => error.message.includes(`not a SQLite database: ${resolveStateFile(workspace)}`)
+    );
     assert.equal(fs.readFileSync(resolveStateFile(workspace), "utf8"), "not sqlite");
   } finally {
     cleanup();
   }
+});
+
+test("tests cannot resolve the real installation store", () => {
+  const realStateRoot = path.join(os.userInfo().homedir, ".codex", "state", "codex-companion");
+  const refusal = /must not use the real bridge state/;
+  assert.throws(() => resolveStateDir("/any", { CODEX_COMPANION_STATE_DIR: realStateRoot }), refusal);
+  assert.throws(() => resolveStateDir("/any", { CODEX_COMPANION_STATE_DIR: `${realStateRoot}-other` }), refusal);
+  assert.equal(resolveStateDir("/any", { CODEX_COMPANION_STATE_DIR: "/tmp/elsewhere" }), path.resolve("/tmp/elsewhere"));
 });
 
 test("multiprocess admission is idempotent and active task keys stay exclusive", async () => {

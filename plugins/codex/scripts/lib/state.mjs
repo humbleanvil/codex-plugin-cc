@@ -741,6 +741,23 @@ function verifyStorePath(dbPath) {
   }
 }
 
+const SQLITE_HEADER = Buffer.from("SQLite format 3\0", "latin1");
+
+// The file is never replaced automatically: it is the only record of job
+// custody and grants, and starting empty could dispatch a second writer.
+function assertSqliteFile(dbPath) {
+  const header = Buffer.alloc(SQLITE_HEADER.length);
+  const fd = fs.openSync(dbPath, "r");
+  let length;
+  try {
+    length = fs.readSync(fd, header, 0, header.length, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (length === 0 || header.subarray(0, length).equals(SQLITE_HEADER)) return;
+  throw new Error(`State database is not a SQLite database: ${dbPath}. Nothing was changed. After checking that no Codex job is still running, move this file aside (keep it) and the next command creates an empty store. Job history, worktree grants and settings held in the old file are not recovered.`);
+}
+
 function openDatabase(dbPath) {
   if (!verifyStorePath(dbPath)) {
     try {
@@ -751,6 +768,7 @@ function openDatabase(dbPath) {
       verifyStorePath(dbPath);
     }
   }
+  assertSqliteFile(dbPath);
   const db = new DatabaseSync(dbPath);
   try {
     db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;");
@@ -797,7 +815,7 @@ function openInitializedDatabase(stateDir, dbPath) {
   try {
     const integrity = db.prepare("PRAGMA quick_check").get()?.quick_check;
     if (integrity !== "ok") {
-      throw new Error(`State database integrity check failed (${integrity ?? "unknown"}); refusing to continue.`);
+      throw new Error(`State database integrity check failed (${integrity ?? "unknown"}) for ${dbPath}; refusing to continue.`);
     }
     return db;
   } catch (error) {
