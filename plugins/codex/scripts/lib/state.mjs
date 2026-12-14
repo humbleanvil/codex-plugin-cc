@@ -741,6 +741,15 @@ function verifyStorePath(dbPath) {
   }
 }
 
+// The file is never replaced automatically: it is the only record of job
+// custody and grants, and starting empty could dispatch a second writer.
+// SQLite's own error is used because opening and closing a second descriptor on
+// the database would drop the POSIX locks of connections already open here.
+function describeOpenError(error, dbPath) {
+  if (error?.errcode !== 26) return error;
+  return new Error(`State database is not a SQLite database: ${dbPath}. It was not replaced, although SQLite may have merged a leftover -wal file into it. After checking that no Codex job is still running, move this file, together with any -wal and -shm files beside it, to a backup folder. The next command creates an empty store: job history, worktree grants and settings in the old files are not recovered.`, { cause: error });
+}
+
 function openDatabase(dbPath) {
   if (!verifyStorePath(dbPath)) {
     try {
@@ -759,7 +768,7 @@ function openDatabase(dbPath) {
     return db;
   } catch (error) {
     try { db.close(); } catch {}
-    throw error;
+    throw describeOpenError(error, dbPath);
   }
 }
 
@@ -797,7 +806,7 @@ function openInitializedDatabase(stateDir, dbPath) {
   try {
     const integrity = db.prepare("PRAGMA quick_check").get()?.quick_check;
     if (integrity !== "ok") {
-      throw new Error(`State database integrity check failed (${integrity ?? "unknown"}); refusing to continue.`);
+      throw new Error(`State database integrity check failed (${integrity ?? "unknown"}) for ${dbPath}; refusing to continue.`);
     }
     return db;
   } catch (error) {
