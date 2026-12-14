@@ -4,6 +4,10 @@ import path from "node:path";
 import process from "node:process";
 import { spawnSync } from "node:child_process";
 
+// A Claude session exports its own IDs, which outrank the ones tests set.
+delete process.env.CLAUDE_CODE_SESSION_ID;
+delete process.env.CODEX_COMPANION_SESSION_ID;
+
 export function makeTempDir(prefix = "codex-plugin-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }

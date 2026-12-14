@@ -522,6 +522,16 @@ If the plugin reports a dead-owner or incomplete `.state-migration.lock`, do
 not remove it while any session, broker, task, or worker is active. Follow the
 packaged [interrupted state open procedure](plugins/codex/skills/development-lead/references/bridge-recovery-upgrades.md#recover-an-interrupted-state-open).
 
+Every host and worktree shares one store, so its location does not follow
+`CLAUDE_PLUGIN_DATA`; that variable is only read to import legacy `state.json`
+records left by older versions. `CODEX_COMPANION_STATE_DIR` moves the whole store. If a
+command reports that the state file is not a SQLite database, it has not been
+replaced, although SQLite may have merged a leftover `-wal` file into it. Check
+that no Codex job is running, then move the named file and any
+`-wal` and `-shm` files beside it to a backup folder together. The next command
+creates an empty store without the old job history,
+worktree grants or settings.
+
 Before an upgrade or rollback, take an offline copy of the exact active state
 directory, including SQLite sidecar files and retained job logs. Use the same
 `CODEX_COMPANION_STATE_DIR` and trust-profile values that the sessions used;
