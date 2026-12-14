@@ -504,6 +504,38 @@ test("adversarial review passes the requested effort to the turn and review refu
   assert.match(native.stderr, /cannot set a reasoning effort/);
 });
 
+for (const behavior of ["review-ok", "mcp-stays-enabled"]) {
+  test(`task --isolated runs a turn only once every MCP server is disabled (${behavior})`, () => {
+    const repo = makeTempDir();
+    const binDir = makeTempDir();
+    installFakeCodex(binDir, behavior);
+    initRuntimeRepo(repo);
+    fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+    run("git", ["add", "README.md"], { cwd: repo });
+    run("git", ["commit", "-m", "init"], { cwd: repo });
+    const env = buildEnv(binDir);
+
+    const result = run("node", [SCRIPT, "task", "--isolated", "--json", "review the change"], { cwd: repo, env });
+    const native = JSON.parse(fs.readFileSync(fakeCodexStatePath(binDir, repo), "utf8"));
+    if (behavior === "mcp-stays-enabled") {
+      assert.notEqual(result.status, 0);
+      assert.match(`${result.stdout}${result.stderr}`, /Isolated launch refused before any turn: .*linear/);
+      assert.equal(native.turnStartCount ?? 0, 0);
+      return;
+    }
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout).isolation.mcpServers, [{ name: "linear", runtimeStatus: "disabled" }]);
+    const config = native.threadConfigs[native.lastTurnStart.threadId];
+    assert.equal(config["features.apps"], false);
+    assert.equal(config.web_search, "disabled");
+    assert.equal(config["agents.enabled"], false);
+
+    const resumed = run("node", [SCRIPT, "task", "--isolated", "--resume-last", "again"], { cwd: repo, env });
+    assert.notEqual(resumed.status, 0);
+    assert.match(resumed.stderr, /starts a new thread/);
+  });
+}
+
 test("adversarial review accepts the same base-branch targeting as review", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();

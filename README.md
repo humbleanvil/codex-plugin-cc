@@ -254,6 +254,14 @@ Examples:
 /codex:rescue --model spark fix the issue quickly
 /codex:rescue --background investigate the regression
 ```
+The companion's `task` command also takes `--isolated`, for work such as a final
+review that must not reach connected services. It starts a new thread with app
+connectors, plugins, browser and computer use, subagents, image generation, web
+search and every MCP server switched off, and refuses to start the turn unless Codex reports each
+remaining server as disabled. The `--json` result lists them under `isolation`.
+The proof covers MCP servers, which include app connectors; the other switches
+are set in the thread configuration and not reported back. The read-only sandbox still applies to shell commands.
+
 
 You can also just ask for a task to be delegated to Codex:
 

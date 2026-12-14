@@ -86,7 +86,8 @@ function buildThreadParams(cwd, options = {}) {
     approvalPolicy: options.approvalPolicy ?? "never",
     sandbox: options.sandbox ?? "read-only",
     serviceName: SERVICE_NAME,
-    ephemeral: options.ephemeral ?? true
+    ephemeral: options.ephemeral ?? true,
+    ...(options.config ? { config: options.config } : {})
   };
 }
 
@@ -857,6 +858,49 @@ async function startThread(client, cwd, options = {}) {
   return response;
 }
 
+// Switches off what Codex adds itself. Configured MCP servers are disabled by
+// name once a probe thread has listed what is left.
+const ISOLATED_CONFIG = Object.freeze({
+  "features.apps": false,
+  "features.plugins": false,
+  "features.browser_use": false,
+  "features.browser_use_external": false,
+  "features.computer_use": false,
+  "features.in_app_browser": false,
+  "features.multi_agent": false,
+  "features.multi_agent_v2": false,
+  "features.image_generation": false,
+  "agents.enabled": false,
+  web_search: "disabled"
+});
+
+async function listThreadMcpServers(client, threadId) {
+  const servers = [];
+  let cursor = null;
+  do {
+    const page = await client.request("mcpServerStatus/list", { threadId, cursor, limit: 100, detail: "toolsAndAuthOnly" });
+    servers.push(...page.data);
+    cursor = page.nextCursor ?? null;
+  } while (cursor);
+  return servers;
+}
+
+async function startIsolatedThread(client, cwd, options) {
+  const probe = await startThread(client, cwd, { ...options, config: ISOLATED_CONFIG, ephemeral: true, threadName: null });
+  const config = { ...ISOLATED_CONFIG };
+  for (const server of await listThreadMcpServers(client, probe.thread.id)) {
+    config[`mcp_servers.${server.name}.enabled`] = false;
+  }
+  const response = await startThread(client, cwd, { ...options, config });
+  const mcpServers = (await listThreadMcpServers(client, response.thread.id))
+    .map(({ name, runtimeStatus }) => ({ name, runtimeStatus }));
+  const enabled = mcpServers.filter((server) => server.runtimeStatus !== "disabled");
+  if (enabled.length > 0) {
+    throw new Error(`Isolated launch refused before any turn: these MCP servers are not disabled: ${enabled.map((server) => server.name).join(", ")}.`);
+  }
+  return { response, isolation: { mcpServers, webSearch: "disabled-by-config" } };
+}
+
 async function resumeThread(client, threadId, cwd, options = {}) {
   return client.request("thread/resume", buildResumeParams(threadId, cwd, options));
 }
@@ -1411,6 +1455,7 @@ export async function runAppServerTurn(cwd, options = {}) {
   return withAppServer(cwd, async (client) => {
     let threadId;
     let threadSelection;
+    let isolation = null;
     const durable = options.durable === true;
     const expectedWorkspace = durable ? fs.realpathSync(options.expectedWorkspace ?? cwd) : null;
     const sandbox = options.sandbox ?? "read-only";
@@ -1434,13 +1479,20 @@ export async function runAppServerTurn(cwd, options = {}) {
         : response.thread.id;
     } else {
       emitProgress(options.onProgress, "Starting Codex task thread.", "starting");
-      const response = await startThread(client, cwd, {
+      const threadOptions = {
         model: options.model,
         developerInstructions: options.developerInstructions,
         sandbox,
         ephemeral: durable || options.persistThread ? false : true,
         threadName: options.persistThread ? options.threadName : options.threadName ?? null
-      });
+      };
+      let response;
+      if (options.isolated) {
+        ({ response, isolation } = await startIsolatedThread(client, cwd, threadOptions));
+        emitProgress(options.onProgress, `Isolated thread: ${isolation.mcpServers.length} MCP server(s), all disabled.`, "starting");
+      } else {
+        response = await startThread(client, cwd, threadOptions);
+      }
       threadSelection = {
         model: response.model ?? null,
         reasoningEffort: response.reasoningEffort ?? null,
@@ -1486,6 +1538,7 @@ export async function runAppServerTurn(cwd, options = {}) {
     return {
       status: buildResultStatus(turnState),
       threadId,
+      isolation,
       turnId: turnState.turnId,
       finalMessage: turnState.finalAnswer ?? turnState.lastAgentMessage,
       finalOutputObserved: turnState.finalAnswer !== null,
