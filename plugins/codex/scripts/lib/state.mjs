@@ -741,21 +741,13 @@ function verifyStorePath(dbPath) {
   }
 }
 
-const SQLITE_HEADER = Buffer.from("SQLite format 3\0", "latin1");
-
 // The file is never replaced automatically: it is the only record of job
 // custody and grants, and starting empty could dispatch a second writer.
-function assertSqliteFile(dbPath) {
-  const header = Buffer.alloc(SQLITE_HEADER.length);
-  const fd = fs.openSync(dbPath, "r");
-  let length;
-  try {
-    length = fs.readSync(fd, header, 0, header.length, 0);
-  } finally {
-    fs.closeSync(fd);
-  }
-  if (length === 0 || header.subarray(0, length).equals(SQLITE_HEADER)) return;
-  throw new Error(`State database is not a SQLite database: ${dbPath}. Nothing was changed. After checking that no Codex job is still running, move this file aside (keep it) and the next command creates an empty store. Job history, worktree grants and settings held in the old file are not recovered.`);
+// SQLite's own error is used because opening and closing a second descriptor on
+// the database would drop the POSIX locks of connections already open here.
+function describeOpenError(error, dbPath) {
+  if (error?.errcode !== 26) return error;
+  return new Error(`State database is not a SQLite database: ${dbPath}. Nothing was changed. After checking that no Codex job is still running, move this file, together with any -wal and -shm files beside it, to a backup folder. The next command creates an empty store: job history, worktree grants and settings in the old files are not recovered.`, { cause: error });
 }
 
 function openDatabase(dbPath) {
@@ -768,7 +760,6 @@ function openDatabase(dbPath) {
       verifyStorePath(dbPath);
     }
   }
-  assertSqliteFile(dbPath);
   const db = new DatabaseSync(dbPath);
   try {
     db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;");
@@ -777,7 +768,7 @@ function openDatabase(dbPath) {
     return db;
   } catch (error) {
     try { db.close(); } catch {}
-    throw error;
+    throw describeOpenError(error, dbPath);
   }
 }
 
