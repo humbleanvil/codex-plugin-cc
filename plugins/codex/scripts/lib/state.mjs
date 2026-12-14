@@ -747,7 +747,7 @@ function verifyStorePath(dbPath) {
 // the database would drop the POSIX locks of connections already open here.
 function describeOpenError(error, dbPath) {
   if (error?.errcode !== 26) return error;
-  return new Error(`State database is not a SQLite database: ${dbPath}. Nothing was changed. After checking that no Codex job is still running, move this file, together with any -wal and -shm files beside it, to a backup folder. The next command creates an empty store: job history, worktree grants and settings in the old files are not recovered.`, { cause: error });
+  return new Error(`State database is not a SQLite database: ${dbPath}. It was not replaced, although SQLite may have merged a leftover -wal file into it. After checking that no Codex job is still running, move this file, together with any -wal and -shm files beside it, to a backup folder. The next command creates an empty store: job history, worktree grants and settings in the old files are not recovered.`, { cause: error });
 }
 
 function openDatabase(dbPath) {

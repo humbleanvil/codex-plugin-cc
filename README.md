@@ -525,8 +525,9 @@ packaged [interrupted state open procedure](plugins/codex/skills/development-lea
 Every host and worktree shares one store, so its location does not follow
 `CLAUDE_PLUGIN_DATA`; that variable is only read to import legacy `state.json`
 records left by older versions. `CODEX_COMPANION_STATE_DIR` moves the whole store. If a
-command reports that the state file is not a SQLite database, nothing has been
-changed: check that no Codex job is running, then move the named file and any
+command reports that the state file is not a SQLite database, it has not been
+replaced, although SQLite may have merged a leftover `-wal` file into it. Check
+that no Codex job is running, then move the named file and any
 `-wal` and `-shm` files beside it to a backup folder together. The next command
 creates an empty store without the old job history,
 worktree grants or settings.
