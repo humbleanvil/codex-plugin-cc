@@ -92,7 +92,7 @@ function printUsage() {
       "  node scripts/codex-companion.mjs setup [--diagnose] [--enable-review-gate|--disable-review-gate] [--json]",
       "  node scripts/codex-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
       "  node scripts/codex-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [focus text]",
-      "  node scripts/codex-companion.mjs task [--background] [--write] [--task-key <id>] [--resume-last|--resume|--fresh] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
+      "  node scripts/codex-companion.mjs task [--background] [--write] [--task-key <id>] [--resume-last|--resume|--fresh] [--isolated] [--model <model|spark>] [--effort <none|minimal|low|medium|high|xhigh|max|ultra>] [prompt]",
       "  node scripts/codex-companion.mjs transfer [--source <claude-jsonl>] [--json]",
       "  node scripts/codex-companion.mjs status [job-id] [--all] [--json]",
       "  node scripts/codex-companion.mjs result [job-id] [--json]",
@@ -546,6 +546,7 @@ async function executeTaskRun(request) {
     defaultPrompt: resumeThreadId ? DEFAULT_CONTINUE_PROMPT : "",
     model: request.model,
     effort: request.effort,
+    isolated: Boolean(request.isolated),
     developerInstructions: request.developerInstructions,
     sandbox: request.write ? "workspace-write" : "read-only",
     onProgress: request.onProgress,
@@ -580,6 +581,7 @@ async function executeTaskRun(request) {
     terminalStatus: result.turn?.status ?? null,
     usage: result.usage ?? null,
     nativeSelection: result.nativeSelection ?? null,
+    ...(result.isolation ? { isolation: result.isolation } : {}),
     rawOutput,
     outputCapture: result.finalOutputObserved && result.threadId && result.turnId
       ? { source: "app-server-final-answer-item", threadId: result.threadId, turnId: result.turnId, complete: true }
@@ -670,7 +672,7 @@ function buildTaskJob(workspaceRoot, taskMetadata, write) {
   });
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, isolated, jobId }) {
   return {
     cwd,
     model,
@@ -678,6 +680,7 @@ function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, jobId
     prompt,
     write,
     resumeLast,
+    ...(isolated ? { isolated } : {}),
     jobId
   };
 }
@@ -891,7 +894,7 @@ async function handleReview(argv) {
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
     valueOptions: ["model", "effort", "cwd", "prompt-file", "task-key"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"],
+    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "isolated"],
     aliasMap: {
       m: "model"
     }
@@ -909,6 +912,11 @@ async function handleTask(argv) {
     throw new Error("Choose either --resume/--resume-last or --fresh.");
   }
   const write = Boolean(options.write);
+  const isolated = Boolean(options.isolated);
+  // A resumed thread keeps the tools it started with.
+  if (isolated && resumeLast) {
+    throw new Error("`--isolated` starts a new thread; it cannot be combined with --resume/--resume-last.");
+  }
   const taskKey = options["task-key"] ?? null;
   if (taskKey !== null && !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(taskKey)) {
     throw new Error("Provide a valid task key.");
@@ -930,6 +938,7 @@ async function handleTask(argv) {
       prompt,
       write,
       resumeLast,
+      isolated,
       jobId: job.id
     });
     const { payload } = enqueueBackgroundTask(job, request);
@@ -948,6 +957,7 @@ async function handleTask(argv) {
         prompt,
         write,
         resumeLast,
+        isolated,
         jobId: job.id,
         ownerContext,
         onProgress: progress

@@ -416,9 +416,20 @@ rl.on("line", (line) => {
           sandbox: message.params.sandbox ?? null,
           cwd: message.params.cwd
         };
+        state.threadConfigs = { ...(state.threadConfigs ?? {}), [thread.id]: message.params.config ?? {} };
         saveState(state);
         send({ id: message.id, result: { thread: buildThread(thread), model: message.params.model || "gpt-5.4", modelProvider: "openai", serviceTier: null, cwd: thread.cwd, approvalPolicy: "never", sandbox: buildSandbox(message.params, thread.cwd), reasoningEffort: null } });
         send({ method: "thread/started", params: { thread: { id: thread.id } } });
+        break;
+      }
+
+      case "mcpServerStatus/list": {
+        const config = state.threadConfigs?.[message.params.threadId] ?? {};
+        const names = ["linear", ...(config["features.apps"] === false ? [] : ["codex_apps"])];
+        send({ id: message.id, result: { data: names.map((name) => ({
+          name,
+          runtimeStatus: config["mcp_servers." + name + ".enabled"] === false && BEHAVIOR !== "mcp-stays-enabled" ? "disabled" : "connected"
+        })), nextCursor: null } });
         break;
       }
 
