@@ -614,6 +614,20 @@ Then check in with:
 /codex:result
 ```
 
+## Final review launcher
+
+`scripts/final-review.mjs` runs one read-only, isolated `task` review and checks mechanically whether it could be credited:
+
+```bash
+node plugins/codex/scripts/final-review.mjs \
+  --cwd /path/to/worktree --base <full-sha> --head <full-sha> \
+  --prompt-file /path/to/prompt.md --record /path/outside/the/worktree/record.json
+```
+
+`--model` defaults to `gpt-6.2-sol`, `--effort` to `high` (any other value fails the checks) and `--timeout-minutes` to 60. It needs a session id in `CLAUDE_CODE_SESSION_ID` or `CODEX_COMPANION_SESSION_ID`, a clean worktree at `--head`, and a `CODEX_COMPANION_STATE_DIR` that is unset or absolute.
+
+It prints a JSON report, also stored in the record file, with a verdict of `NOT CREDITED` (exit 1) or `MECHANICAL CHECKS PASSED` (exit 0). A pass is not credit: read the printed answer for the reviewer's tool disclosures and its statement on prohibited calls, which are self-reported. The result is left unacknowledged. A job that outlives the timeout is left running, and an unresolved launch is never retried or cancelled.
+
 ## Codex Integration
 
 The Codex plugin wraps the [Codex app server](https://developers.openai.com/codex/app-server). It uses the global `codex` binary installed in your environment and [applies the same configuration](https://developers.openai.com/codex/config-basic).
