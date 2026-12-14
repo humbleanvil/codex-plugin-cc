@@ -208,7 +208,7 @@ Runs a **steerable** review that questions the chosen implementation and design.
 It can be used to pressure-test assumptions, tradeoffs, failure modes, and whether a different approach would have been safer or simpler.
 
 It uses the same review target selection as `/codex:review`, including `--base <ref>` for branch review.
-It also supports `--wait` and `--background`. Unlike `/codex:review`, it can take extra focus text after the flags.
+It also supports `--wait` and `--background`. Unlike `/codex:review`, it can take extra focus text after the flags, and `--effort <none|minimal|low|medium|high|xhigh|max|ultra>` sets the reasoning effort for the review turn (without it, Codex uses its configured default).
 
 Use it when you want:
 

@@ -482,6 +482,28 @@ test("adversarial review renders structured findings over app-server turn/start"
   assert.match(result.stdout, /Missing empty-state guard/);
 });
 
+test("adversarial review passes the requested effort to the turn and review refuses it", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initRuntimeRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "README.md"), "changed\n");
+  const env = buildEnv(binDir);
+
+  const result = run("node", [SCRIPT, "adversarial-review", "--effort", "high", "check rollback"], { cwd: repo, env });
+  assert.equal(result.status, 0, result.stderr);
+  const turn = JSON.parse(fs.readFileSync(fakeCodexStatePath(binDir, repo), "utf8")).lastTurnStart;
+  assert.equal(turn.effort, "high");
+  assert.doesNotMatch(turn.prompt, /--effort/);
+
+  const native = run("node", [SCRIPT, "review", "--effort", "high"], { cwd: repo, env });
+  assert.notEqual(native.status, 0);
+  assert.match(native.stderr, /cannot set a reasoning effort/);
+});
+
 test("adversarial review accepts the same base-branch targeting as review", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
