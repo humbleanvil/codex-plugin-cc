@@ -260,7 +260,11 @@ connectors, plugins, browser and computer use, subagents, image generation, web
 search and every MCP server switched off, and refuses to start the turn unless Codex reports each
 remaining server as disabled. The `--json` result lists them under `isolation`.
 The proof covers MCP servers, which include app connectors; the other switches
-are set in the thread configuration and not reported back. The read-only sandbox still applies to shell commands.
+are set in the thread configuration and not reported back. Without `--write`, shell commands stay in
+the read-only sandbox. Versions without this flag treat it as prompt text and
+run with every connector, so a caller that depends on it must pass `--json` and
+reject a result that has no `isolation` field. Do not `--resume` an isolated
+thread for more review: a resumed thread gets the normal tool set.
 
 
 You can also just ask for a task to be delegated to Codex:

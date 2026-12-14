@@ -1530,7 +1530,9 @@ export async function runAppServerTurn(cwd, options = {}) {
       {
         onProgress: options.onProgress,
         durable,
-        allowDirectRetry: !options.requireBroker,
+        // A direct retry would run the thread in a process that never got the
+        // isolation settings.
+        allowDirectRetry: !options.requireBroker && !options.isolated,
         beforeTurnStart: options.beforeTurnStart
       }
     );
