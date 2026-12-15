@@ -786,10 +786,10 @@ rl.on("line", (line) => {
         }
 
         const items = [
-          ...(BEHAVIOR === "with-web-search"
+          ...(BEHAVIOR === "with-web-search" || BEHAVIOR === "with-empty-web-search"
             ? [
-                { started: { type: "webSearch", id: "search_" + turnId, query: "current codex release notes", action: null } },
-                { completed: { type: "webSearch", id: "search_" + turnId, query: "current codex release notes", action: null } }
+                { started: { type: "webSearch", id: "search_" + turnId, query: BEHAVIOR === "with-web-search" ? "current codex release notes" : "", action: null } },
+                { completed: { type: "webSearch", id: "search_" + turnId, query: BEHAVIOR === "with-web-search" ? "current codex release notes" : "", action: null } }
               ]
             : []),
           ...(BEHAVIOR === "with-reasoning"

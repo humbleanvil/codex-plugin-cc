@@ -30,9 +30,10 @@ const NOTE =
   "The result has not been acknowledged.";
 
 // Progress lines the companion writes for calls a final review must not make: file changes,
-// MCP and dynamic tools, subagents and collaboration tools, and web searches ("Searching: ...").
+// MCP and dynamic tools, subagents and collaboration tools, and web searches ("Searching: ..."; the
+// companion trims the line, so a search with an empty query is just "Searching:").
 const PROHIBITED_LOG_LINE =
-  /^\[\d{4}-\d\d-\d\dT[^\]]+\] (?:Applying \d+ file change|File changes |Calling |Running tool: |Tool |Starting subagent |Starting collaboration tool|Searching: )/;
+  /^\[\d{4}-\d\d-\d\dT[^\]]+\] (?:Applying \d+ file change|File changes |Calling |Running tool: |Tool |Starting subagent |Starting collaboration tool|Searching:(?:\s|$))/;
 
 const checks = [];
 
@@ -301,7 +302,7 @@ async function main() {
         fs.writeFileSync(options.record, `${JSON.stringify(launchRecord, null, 2)}\n`, { mode: 0o600, flag: "wx" });
         record = launchRecord;
       } catch (error) {
-        check("record-created", false, `${options.record} could not be created exclusively (${error.code ?? error.message}); nothing was launched`);
+        check("record-created", false, `${options.record} could not be created exclusively (${error.code ?? error.message}); nothing was launched. If the file now exists it may be partial (for example after ENOSPC) or from a crashed run: it has no jobId before the launch, and every retry on this path is refused as an earlier record. Inspect it for a running job, then use a new --record path.`);
       }
     }
     if (record) {
@@ -341,7 +342,7 @@ async function main() {
     } catch (error) {
       report.verdict = FAILED;
       report.record.written = false;
-      report.checks.push({ name: "record-written", passed: false, detail: error.message });
+      report.checks.push({ name: "record-written", passed: false, detail: `${error.message}. record.written=false means this report is not stored; the launch-time record (jobId, if the launch got that far) is still on disk at ${options.record}.` });
     }
   }
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);

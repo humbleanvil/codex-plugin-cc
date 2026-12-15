@@ -96,6 +96,17 @@ test("a web search in the job log is not credited", () => {
   assert.match(JSON.stringify(check.detail), /Searching: current codex release notes/);
 });
 
+test("a web search with an empty query is still not credited", () => {
+  // The companion trims the log line, so the search is logged as "Searching:" with nothing after it.
+  const { status, report, failed } = review(setup("with-empty-web-search"));
+
+  assert.equal(status, 1);
+  assert.equal(report.verdict, "NOT CREDITED");
+  assert.deepEqual(failed, ["log-no-prohibited-calls"]);
+  const check = report.checks.find((entry) => entry.name === "log-no-prohibited-calls");
+  assert.ok(check.detail.some((line) => /\] Searching:$/.test(line)), JSON.stringify(check.detail));
+});
+
 test("the report and the record carry the thread, turn and served model ids of the job", () => {
   const fixture = setup();
   const { report, failed } = review(fixture);
@@ -199,12 +210,19 @@ test("a record that cannot be created stops the launch and names that one failur
 
   assert.equal(status, 1);
   assert.deepEqual(failed, ["record-created"]);
+  assert.match(JSON.stringify(report.checks.find((entry) => entry.name === "record-created").detail), /Inspect it for a running job, then use a new --record path/);
   assert.equal(report.record.written, false);
   assert.equal(fixture.turns(), 0);
 });
 
 for (const [label, extra] of [
   ["model", ["--model", "gpt-5.4-mini"]],
+  ["model in --name=value form", ["--model=gpt-5.4-mini"]],
+  ["model spelled in another case", ["--model", "GPT-6.2-Sol"]],
+  ["model with a trailing space", ["--model=gpt-6.2-sol "]],
+  ["effort spelled in another case", ["--effort", "High"]],
+  ["effort with a leading space", ["--effort", " high"]],
+  ["empty effort", ["--effort="]],
   ["effort", ["--effort", "low"]],
   ["model and effort", ["--model", "gpt-6.2-sol", "--effort", "medium"]]
 ]) {
@@ -219,6 +237,14 @@ for (const [label, extra] of [
     assert.equal(fs.existsSync(fixture.record), false);
   });
 }
+
+test("the credited model and effort may be given in --name=value form", () => {
+  const fixture = setup();
+  const { status, failed } = review(fixture, { args: [...fixture.args, "--model=gpt-6.2-sol", "--effort=high"] });
+
+  assert.deepEqual(failed, []);
+  assert.equal(status, 0);
+});
 
 test("the credited model and effort may be given explicitly", () => {
   const fixture = setup();
