@@ -44,10 +44,13 @@ function alive(pid) {
   try { process.kill(pid, 0); return true; } catch (error) { return error?.code === "EPERM"; }
 }
 
-function isBrokerProcess(pid) {
-  if (process.platform === "win32") return false;
-  const result = spawnSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" });
-  return result.status === 0 && /app-server-broker\.mjs/.test(result.stdout);
+// True only for the broker this test started: its script name and its own endpoint are both in the
+// process arguments, so a pid reused by another session's broker (a different endpoint) is never signalled.
+export function isBrokerProcess(pid, endpoint) {
+  if (process.platform === "win32" || !endpoint) return false;
+  const result = spawnSync("ps", ["-ww", "-p", String(pid), "-o", "command="], { encoding: "utf8" });
+  return result.status === 0 && /app-server-broker\.mjs/.test(result.stdout) &&
+    result.stdout.split(/\s+/).includes(endpoint) && /--endpoint\s/.test(result.stdout);
 }
 
 async function waitForExit(pid) {
@@ -65,7 +68,7 @@ async function stopBroker({ endpoint, epoch, pid }) {
   if (!Number.isInteger(pid) || pid <= 0) return acknowledged ? null : `broker ${endpoint} did not acknowledge shutdown and has no recorded pid`;
   if (await waitForExit(pid)) return null;
   // The recorded pid may have been reused after a crash: signal it only while it still is a broker.
-  if (!isBrokerProcess(pid)) return null;
+  if (!isBrokerProcess(pid, endpoint)) return null;
   for (const signal of ["SIGTERM", "SIGKILL"]) {
     try { process.kill(pid, signal); } catch {}
     if (await waitForExit(pid)) return null;

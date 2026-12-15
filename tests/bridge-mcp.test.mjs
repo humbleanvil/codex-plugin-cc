@@ -156,6 +156,8 @@ function fixture(t, behavior, isolatedNative = false) {
         child.once("close", resolve);
         child.kill();
       })));
+      // Not redundant with the hook in fake-codex-fixture: that one runs while the clients and their detached
+      // workers are still alive, and a worker can bring a broker up after it. This runs once the clients are gone.
       // Brokers are stopped from the store's own record, and the directory is removed even if one resists.
       await stopBrokersIn([stateDir]);
     } finally {
