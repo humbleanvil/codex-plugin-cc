@@ -15,6 +15,8 @@ function setup(behavior = "review-ok") {
   const repo = fs.realpathSync(makeTempDir());
   const binDir = makeTempDir();
   const outside = makeTempDir();
+  // The launcher's per-job directories go under its own temporary directory, not the shared one.
+  const scratch = makeTempDir();
   installFakeCodex(binDir, behavior);
   initGitRepo(repo);
   const commit = (message) => {
@@ -26,13 +28,13 @@ function setup(behavior = "review-ok") {
   const promptFile = path.join(outside, "prompt.md");
   fs.writeFileSync(promptFile, "Give the final review.\n");
   const record = path.join(outside, "record.json");
-  const env = { ...buildEnv(binDir), CLAUDE_CODE_SESSION_ID: "session-final" };
+  const env = { ...buildEnv(binDir), CLAUDE_CODE_SESSION_ID: "session-final", TMPDIR: scratch };
   const args = ["--cwd", repo, "--base", base, "--head", head, "--prompt-file", promptFile, "--record", record];
   const turns = () => {
     const state = fakeCodexStatePath(binDir, repo);
     return fs.existsSync(state) ? JSON.parse(fs.readFileSync(state, "utf8")).turnStartCount ?? 0 : 0;
   };
-  return { repo, outside, record, env, args, turns };
+  return { repo, binDir, scratch, outside, record, env, args, turns };
 }
 
 function review(fixture, { script = SCRIPT, env = fixture.env, args = fixture.args } = {}) {
@@ -128,4 +130,78 @@ test("a launch with no matching job stays unresolved and is not retried", () => 
   assert.equal(status, 1);
   assert.deepEqual(failed, ["launch-resolved"]);
   assert.equal(fixture.turns(), 0);
+});
+
+// The shim cache lives only on macOS, where Apple's developer-tools shim exists.
+const SHIM_TEST = { skip: process.platform !== "darwin" || !fs.existsSync("/usr/bin/git") };
+
+function appServerEnv(fixture) {
+  const state = fakeCodexStatePath(fixture.binDir, fixture.repo);
+  return JSON.parse(fs.readFileSync(state, "utf8")).appServerEnv;
+}
+
+test("the job starts with a warmed per-job shim cache that is recorded", SHIM_TEST, () => {
+  const fixture = setup();
+  const { status, failed } = review(fixture);
+
+  assert.deepEqual(failed, []);
+  assert.equal(status, 0);
+  const record = JSON.parse(fs.readFileSync(fixture.record, "utf8"));
+  const cache = record.jobEnv.xcrun_db;
+  assert.ok(path.isAbsolute(cache));
+  assert.ok(fs.statSync(cache).size > 0, "the cache was warmed before the launch");
+  assert.ok(path.relative(fixture.repo, cache).startsWith(".."), "the cache is outside the worktree");
+  assert.deepEqual(appServerEnv(fixture), { xcrun_db: cache });
+});
+
+test("a hostile inherited shim environment is replaced for the job", SHIM_TEST, () => {
+  const fixture = setup();
+  const hostile = path.join(fixture.outside, "hostile_db");
+  const env = { ...fixture.env, xcrun_db: hostile, xcrun_nocache: "1" };
+  const { status, failed } = review(fixture, { env });
+
+  assert.deepEqual(failed, []);
+  assert.equal(status, 0);
+  const cache = JSON.parse(fs.readFileSync(fixture.record, "utf8")).jobEnv.xcrun_db;
+  assert.notEqual(cache, hostile);
+  assert.deepEqual(appServerEnv(fixture), { xcrun_db: cache });
+});
+
+test("each review gets its own cache directory", SHIM_TEST, () => {
+  const first = setup();
+  const second = setup();
+  second.env.TMPDIR = first.scratch;
+  const caches = [first, second].map((fixture) => {
+    review(fixture);
+    return JSON.parse(fs.readFileSync(fixture.record, "utf8")).jobEnv.xcrun_db;
+  });
+
+  assert.notEqual(caches[0], caches[1]);
+  assert.equal(path.dirname(path.dirname(caches[0])), path.dirname(path.dirname(caches[1])));
+  assert.equal(path.basename(caches[0]), "xcrun_db");
+});
+
+test("a failed preflight creates no cache directory and starts no job", SHIM_TEST, () => {
+  const fixture = setup();
+  fs.writeFileSync(path.join(fixture.repo, "untracked.txt"), "x\n");
+  const { status } = review(fixture);
+
+  assert.equal(status, 1);
+  assert.deepEqual(fs.readdirSync(fixture.scratch).filter((name) => name.startsWith("final-review-xcrun-")), []);
+  assert.equal(fixture.turns(), 0);
+});
+
+test("without the shim cache the job is not given a shim variable", () => {
+  const fixture = setup();
+  const hostile = path.join(fixture.outside, "hostile_db");
+  const script = scriptWithCompanion("run(\"inherit\"); process.exit(0);");
+  const source = fs.readFileSync(script, "utf8");
+  // Force the no-shim path: pretend the platform has no Apple shim.
+  fs.writeFileSync(script, source.replace('process.platform !== "darwin" ||', "true ||"));
+  const { failed } = review(fixture, { script, env: { ...fixture.env, xcrun_db: hostile, xcrun_nocache: "1" } });
+
+  assert.deepEqual(failed, []);
+  const record = JSON.parse(fs.readFileSync(fixture.record, "utf8"));
+  assert.equal(record.jobEnv, null);
+  assert.deepEqual(appServerEnv(fixture), process.platform === "darwin" ? {} : { xcrun_db: hostile, xcrun_nocache: "1" });
 });

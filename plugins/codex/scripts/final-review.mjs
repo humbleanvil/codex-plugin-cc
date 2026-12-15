@@ -7,6 +7,7 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -33,6 +34,15 @@ const NOTE =
 const PROHIBITED_LOG_LINE =
   /^\[\d{4}-\d\d-\d\dT[^\]]+\] (?:Applying \d+ file change|File changes |Calling |Running tool: |Tool |Starting subagent |Starting collaboration tool)/;
 
+// Apple's developer-tools shim (`/usr/bin/git` and its siblings) keeps a lookup cache and rewrites it
+// when it cannot find a valid one. Inside the read-only review sandbox it cannot find the user cache
+// directory, falls back to `/tmp/xcrun_db-*` and is denied every time. The shim reads its cache path
+// from `xcrun_db` and ignores the cache entirely when `xcrun_nocache` is set (it then writes anyway),
+// so the job gets a cache the launcher warmed beforehand and only has to read.
+const XCRUN_CACHE_ENV = "xcrun_db";
+const XCRUN_NO_CACHE_ENV = "xcrun_nocache";
+const XCRUN_SHIM_GIT = "/usr/bin/git";
+
 const checks = [];
 
 function check(name, passed, detail) {
@@ -43,6 +53,45 @@ function check(name, passed, detail) {
 function git(cwd, args) {
   const result = spawnSync("git", ["--no-optional-locks", ...args], { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   return result.status === 0 ? result.stdout.trim() : null;
+}
+
+function withoutXcrunOverrides(env) {
+  const result = { ...env };
+  delete result[XCRUN_CACHE_ENV];
+  delete result[XCRUN_NO_CACHE_ENV];
+  return result;
+}
+
+// One new per-job directory holding a warmed shim cache. It is never writable by the job: the sandbox
+// only reads it. Returns null (and removes the directory) when the shim is absent or did not write it.
+function prepareShimCache() {
+  if (process.platform !== "darwin" || !fs.existsSync(XCRUN_SHIM_GIT)) return null;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "final-review-xcrun-"));
+  const file = path.join(dir, "xcrun_db");
+  const warmed = spawnSync(XCRUN_SHIM_GIT, ["--version"], {
+    env: { ...withoutXcrunOverrides(process.env), [XCRUN_CACHE_ENV]: file },
+    stdio: "ignore",
+    timeout: 30_000
+  });
+  let usable = false;
+  try {
+    usable = warmed.status === 0 && fs.lstatSync(file).isFile() && fs.statSync(file).size > 0;
+  } catch {}
+  if (!usable) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    return null;
+  }
+  return { dir, file };
+}
+
+// The environment every companion call, and so the job's broker, app-server and shell, starts with.
+// The two shim variables are always ours on macOS: an inherited value is dropped, never passed on.
+function jobEnvironment(context) {
+  const env = process.platform === "darwin" ? withoutXcrunOverrides(process.env) : { ...process.env };
+  if (context.shimCache) env[XCRUN_CACHE_ENV] = context.shimCache.file;
+  // The job is stamped from this variable alone, so set it even when only Claude's is present.
+  env[SESSION_ID_ENV] = context.sessionId;
+  return env;
 }
 
 function inspectSource(cwd, base) {
@@ -115,8 +164,7 @@ function writeRecord(file, record) {
 function companion(context, args, timeoutMs) {
   const result = spawnSync(process.execPath, [COMPANION, ...args, "--cwd", context.cwd, "--json"], {
     cwd: context.cwd,
-    // The job is stamped from this variable alone, so set it even when only Claude's is present.
-    env: { ...process.env, [SESSION_ID_ENV]: context.sessionId },
+    env: jobEnvironment(context),
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
     timeout: Math.ceil(timeoutMs)
@@ -264,12 +312,19 @@ async function main() {
     options = parseOptions(process.argv.slice(2));
     context = preflight(options);
     if (context) {
+      let shimCache = null;
+      try {
+        shimCache = prepareShimCache();
+      } catch {}
+      context.shimCache = shimCache;
       const stateEnv = Object.fromEntries([STATE_DIR_ENV, "CODEX_COMPANION_TRUST_PROFILE"]
         .filter((name) => process.env[name] !== undefined)
         .map((name) => [name, process.env[name]]));
       record = {
         sessionId: context.sessionId,
         stateEnv,
+        // Recorded with the job and kept after it: the directory holds one small cache file.
+        jobEnv: shimCache ? { [XCRUN_CACHE_ENV]: shimCache.file } : null,
         taskKey: `final-review-${options.head.slice(0, 12)}-${randomUUID()}`,
         cwd: context.cwd,
         base: options.base,
