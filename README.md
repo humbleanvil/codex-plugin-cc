@@ -628,6 +628,17 @@ node plugins/codex/scripts/final-review.mjs \
 
 It prints a JSON report, also stored in the record file, with a verdict of `NOT CREDITED` (exit 1) or `MECHANICAL CHECKS PASSED` (exit 0). A pass is not credit: read the printed answer for the reviewer's tool disclosures and its statement on prohibited calls, which are self-reported. The result is left unacknowledged. A job that outlives the timeout is left running, and an unresolved launch is never retried or cancelled.
 
+## Job log format
+
+Each job writes a progress log (the `Log:` path in `/codex:status`). It is a best-effort trail, capped at 512 KiB, and a line can fail to write; so that a reader can tell what is missing, the job also keeps counts that do not depend on the log file.
+
+- **Call records.** The first time a tool call appears (a shell command, file change, MCP or dynamic tool, subagent or collaboration tool, or web search), the log gets one line:
+  `[time] Call record #<n> <kind> item=<item id> bytes=<byte length of the full text> sha256=<SHA-256 of the full text> shown=<characters shown> text=<JSON string>`.
+  The text is the shell command, the search query, `server/tool` with its arguments, or the changed paths, and is JSON-quoted so a newline or log-looking text inside a command cannot forge another entry. Up to 2048 characters are shown; `bytes` and `sha256` always cover the whole text, so a longer command can still be checked against a known one. The older short line (`Running command: ...`, cut at 96 characters) is still written for people reading the log.
+- **Accounting.** When the job ends, its job record carries `logAccounting`: `toolCallsSeen`, `toolCallsLogged`, `toolCallsDropped`, `linesLogged`, `linesDropped` and `complete`. A line that was not written whole (the write failed, the 512 KiB cap had been reached, or the cap cut it) counts as dropped; a tool call whose record line is dropped counts under `toolCallsDropped`, and its number is missing from the log's `#<n>` sequence. `complete` is true only when every call seen was logged and no line was dropped. The counts are taken just before the `Final output` block is written, and only calls the plugin recognises as tool calls (the kinds above) are counted.
+- **Status.** `/codex:status` adds one line, `Job log incomplete: <d> of <n> tool calls and <l> lines were not recorded.`, only when `complete` is false.
+- **Final review.** `final-review.mjs` fails a run with `log-complete` unless the record has `logAccounting` with nothing dropped, and with `log-call-records` unless the call records in the log are numbered `1..toolCallsLogged`. A job that ended without accounting (an older plugin, or a worker that died) is not credited.
+
 ## Codex Integration
 
 The Codex plugin wraps the [Codex app server](https://developers.openai.com/codex/app-server). It uses the global `codex` binary installed in your environment and [applies the same configuration](https://developers.openai.com/codex/config-basic).

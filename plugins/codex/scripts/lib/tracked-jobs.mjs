@@ -3,6 +3,13 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import process from "node:process";
 import { SESSION_ID_ENV } from "./session-identity.mjs";
+import {
+  formatCallRecord,
+  noteLine,
+  noteToolCallLogged,
+  noteToolCallSeen,
+  snapshotLogAccounting
+} from "./job-log-accounting.mjs";
 
 import {
   claimJob,
@@ -34,7 +41,8 @@ function normalizeProgressEvent(value) {
       turnId: typeof value.turnId === "string" && value.turnId.trim() ? value.turnId.trim() : null,
       stderrMessage: value.stderrMessage == null ? null : String(value.stderrMessage).trim(),
       logTitle: typeof value.logTitle === "string" && value.logTitle.trim() ? value.logTitle.trim() : null,
-      logBody: value.logBody == null ? null : String(value.logBody).trimEnd()
+      logBody: value.logBody == null ? null : String(value.logBody).trimEnd(),
+      toolCall: value.toolCall && typeof value.toolCall === "object" ? value.toolCall : null
     };
   }
 
@@ -45,23 +53,25 @@ function normalizeProgressEvent(value) {
     turnId: null,
     stderrMessage: String(value ?? "").trim(),
     logTitle: null,
-    logBody: null
+    logBody: null,
+    toolCall: null
   };
 }
 
+// Returns true only when the whole line reached the log.
 export function appendLogLine(logFile, message) {
   const normalized = String(message ?? "").trim();
   if (!logFile || !normalized) {
-    return;
+    return false;
   }
-  appendBoundedLog(logFile, `[${nowIso()}] ${normalized}\n`);
+  return appendBoundedLog(logFile, `[${nowIso()}] ${normalized}\n`);
 }
 
 export function appendLogBlock(logFile, title, body) {
   if (!logFile || !body) {
-    return;
+    return false;
   }
-  appendBoundedLog(logFile, `\n[${nowIso()}] ${title}\n${String(body).trimEnd()}\n`);
+  return appendBoundedLog(logFile, `\n[${nowIso()}] ${title}\n${String(body).trimEnd()}\n`);
 }
 
 function safeLogPath(logFile) {
@@ -122,7 +132,20 @@ function acquireLogLock(logFile) {
   throw new Error("Timed out waiting to append to the job log.");
 }
 
+// Appends under the log lock and counts the attempt, whole or dropped, for the job's log accounting.
 function appendBoundedLog(logFile, value) {
+  let written;
+  try {
+    written = appendBoundedLogUncounted(logFile, value);
+  } catch (error) {
+    noteLine(logFile, false);
+    throw error;
+  }
+  noteLine(logFile, written);
+  return written;
+}
+
+function appendBoundedLogUncounted(logFile, value) {
   const resolved = safeLogPath(logFile);
   const release = acquireLogLock(resolved);
   try {
@@ -137,17 +160,19 @@ function appendBoundedLog(logFile, value) {
       if (!opened.isFile() || opened.nlink !== 1 || (before && (opened.dev !== before.dev || opened.ino !== before.ino))) {
         throw new Error("Opened job log does not match the validated file.");
       }
-      if (opened.size >= MAX_JOB_LOG_BYTES) return;
+      if (opened.size >= MAX_JOB_LOG_BYTES) return false;
       const input = Buffer.from(value, "utf8");
       const available = MAX_JOB_LOG_BYTES - opened.size;
       let output = input;
-      if (input.length > available) {
+      const cut = input.length > available;
+      if (cut) {
         const marker = Buffer.from(LOG_TRUNCATION_MARKER, "utf8");
         const bodyBytes = Math.max(0, available - marker.length);
         output = Buffer.concat([input.subarray(0, bodyBytes), marker.subarray(0, available - bodyBytes)]);
       }
       let offset = 0;
       while (offset < output.length) offset += fs.writeSync(fd, output, offset, output.length - offset);
+      return !cut;
     } finally {
       fs.closeSync(fd);
     }
@@ -336,11 +361,24 @@ export function createProgressReporter({ stderr = false, logFile = null, onEvent
       process.stderr.write(`[codex] ${stderrMessage}\n`);
     }
     onEvent?.(event);
+    if (event.toolCall && logFile) recordToolCall(logFile, event.toolCall);
     writeDiagnostic(() => {
       appendLogLine(logFile, event.message);
       appendLogBlock(logFile, event.logTitle, event.logBody);
     });
   };
+}
+
+// Writes the call's record line, counted as seen, then logged or dropped. A write that fails is
+// reported on stderr like any other log failure and leaves the call counted as dropped.
+function recordToolCall(logFile, toolCall) {
+  const sequence = noteToolCallSeen(logFile, toolCall);
+  if (sequence === null) return;
+  let logged = false;
+  writeDiagnostic(() => {
+    logged = appendLogLine(logFile, formatCallRecord(sequence, toolCall)) === true;
+  });
+  noteToolCallLogged(logFile, logged);
 }
 
 export async function runTrackedJob(job, runner, options = {}) {
@@ -404,7 +442,8 @@ export async function runTrackedJob(job, runner, options = {}) {
         pid: null,
         completedAt,
         ownerOutcome: outcomeUnknown ? "unknown" : "terminal",
-        logFile
+        logFile,
+        logAccounting: snapshotLogAccounting(logFile)
       }, { ...ownerContext, authoritativeTerminal: !outcomeUnknown });
       throw error;
     }
@@ -429,6 +468,7 @@ export async function runTrackedJob(job, runner, options = {}) {
       renderedTruncated: boundedRendered.truncated,
       summary: execution.summary,
       ownerOutcome: completionStatus === "unknown" ? "unknown" : "terminal",
+      logAccounting: snapshotLogAccounting(logFile)
     }, { ...ownerContext, authoritativeTerminal: completionStatus !== "unknown" });
     if (!result.updated) {
       throw new Error(`Job ${job.id} completion was rejected because worker ownership changed.`);
