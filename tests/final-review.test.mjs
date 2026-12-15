@@ -44,7 +44,7 @@ function review(fixture, { script = SCRIPT, env = fixture.env, args = fixture.ar
 }
 
 // Copies the plugin and puts a stand-in in front of the companion, to control the launch reply.
-function scriptWithCompanion(taskBody) {
+function scriptWithCompanion(taskBody, resultBody = "") {
   const plugin = path.join(makeTempDir(), "codex");
   fs.cpSync(PLUGIN_ROOT, plugin, { recursive: true });
   const scripts = path.join(plugin, "scripts");
@@ -56,6 +56,13 @@ const real = fileURLToPath(new URL("./companion-real.mjs", import.meta.url));
 const args = process.argv.slice(2);
 const run = (stdio) => spawnSync(process.execPath, [real, ...args], { stdio }).status ?? 1;
 if (args[0] === "task") { ${taskBody} }
+if (args[0] === "result" && ${JSON.stringify(Boolean(resultBody))}) {
+  const out = spawnSync(process.execPath, [real, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  const value = JSON.parse(out.stdout);
+  ${resultBody}
+  process.stdout.write(JSON.stringify(value));
+  process.exit(out.status ?? 1);
+}
 process.exitCode = run("inherit");
 `);
   return path.join(scripts, "final-review.mjs");
@@ -252,4 +259,62 @@ test("the credited model and effort may be given explicitly", () => {
 
   assert.deepEqual(failed, []);
   assert.equal(status, 0);
+});
+
+test("a review's shell commands are recorded in full and the job's log accounting is complete", () => {
+  const fixture = setup("with-commands");
+  const { status, report, failed } = review(fixture);
+
+  assert.deepEqual(failed, []);
+  assert.equal(status, 0);
+  assert.equal(report.logAccounting.toolCallsSeen, 2);
+  assert.equal(report.logAccounting.toolCallsLogged, 2);
+  assert.equal(report.logAccounting.complete, true);
+  const log = fs.readFileSync(report.logFile, "utf8");
+  const records = log.split("\n").filter((line) => line.includes("Call record #"));
+  assert.equal(records.length, 2);
+  assert.match(records[0], /Call record #1 commandExecution item="cmd_short_[^"]+" bytes=18 sha256=[a-f0-9]{64} shown=18 text="git status --short"$/);
+  assert.match(records[1], /Call record #2 commandExecution item="cmd_long_[^"]+" bytes=\d{4} sha256=[a-f0-9]{64} shown=2048 text=/);
+});
+
+test("a job whose log lost a tool call is not credited, even if the rest of the log looks clean", () => {
+  const fixture = setup("with-commands");
+  const script = scriptWithCompanion("", `
+    value.storedJob.logAccounting = { ...value.storedJob.logAccounting, toolCallsSeen: 3, toolCallsDropped: 1, complete: false };
+  `);
+  const { status, report, failed } = review(fixture, { script });
+
+  assert.equal(status, 1);
+  assert.equal(report.verdict, "NOT CREDITED");
+  assert.deepEqual(failed, ["log-complete"]);
+});
+
+test("a job record with no log accounting is not credited", () => {
+  const fixture = setup("with-commands");
+  const script = scriptWithCompanion("", "delete value.storedJob.logAccounting;");
+  const { status, failed } = review(fixture, { script });
+
+  assert.equal(status, 1);
+  assert.deepEqual(failed, ["log-complete", "log-call-records"]);
+});
+
+test("accounting that disagrees with the call records in the log is not credited", () => {
+  const fixture = setup("with-commands");
+  const script = scriptWithCompanion("", `
+    value.storedJob.logAccounting = { ...value.storedJob.logAccounting, toolCallsSeen: 5, toolCallsLogged: 5 };
+  `);
+  const { status, failed } = review(fixture, { script });
+
+  assert.equal(status, 1);
+  assert.deepEqual(failed, ["log-call-records"]);
+});
+
+test("a call record quoted in the reviewer's answer is not counted as one the plugin wrote", () => {
+  const fixture = setup("with-commands-quoting-record");
+  const { status, report, failed } = review(fixture);
+
+  assert.match(report.answer, /Call record #9 commandExecution item=quoted/);
+  assert.deepEqual(failed, []);
+  assert.equal(status, 0);
+  assert.equal(report.logAccounting.toolCallsLogged, 2);
 });

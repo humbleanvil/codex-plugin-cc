@@ -1,3 +1,5 @@
+import { describeIncompleteLog } from "./job-log-accounting.mjs";
+
 function severityRank(severity) {
   switch (severity) {
     case "critical":
@@ -144,6 +146,10 @@ function pushJobDetails(lines, job, options = {}) {
   }
   if (job.logFile && options.showLog) {
     lines.push(`  Log: ${job.logFile}`);
+  }
+  const incompleteLog = describeIncompleteLog(job.logAccounting);
+  if (incompleteLog) {
+    lines.push(`  ${incompleteLog}`);
   }
   if ((job.status === "queued" || job.status === "running") && options.showCancelHint) {
     lines.push(`  Cancel: /codex:cancel ${job.id}`);

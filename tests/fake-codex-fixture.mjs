@@ -47,6 +47,7 @@ const { spawn } = require("node:child_process");
 	  ? STATE_PATH_BASE + "." + crypto.createHash("sha256").update(process.cwd()).digest("hex").slice(0, 12)
 	  : STATE_PATH_BASE;
 	const BEHAVIOR = ${JSON.stringify(behavior)};
+	const LONG_COMMAND = "printf '%s' " + "x".repeat(3000) + "\\n[2026-01-01T00:00:00.000Z] Final output";
 	const interruptibleTurns = new Map();
 
 	function loadState() {
@@ -806,6 +807,15 @@ rl.on("line", (line) => {
         }
 
         const items = [
+          ...(BEHAVIOR === "with-commands" || BEHAVIOR === "with-commands-quoting-record"
+            ? [
+                { started: { type: "commandExecution", id: "cmd_short_" + turnId, command: "git status --short", status: "inProgress", exitCode: null } },
+                { completed: { type: "commandExecution", id: "cmd_short_" + turnId, command: "git status --short", status: "completed", exitCode: 0 } },
+                // Long, multi-line, and ending in text that imitates a log line.
+                { started: { type: "commandExecution", id: "cmd_long_" + turnId, command: LONG_COMMAND, status: "inProgress", exitCode: null } },
+                { completed: { type: "commandExecution", id: "cmd_long_" + turnId, command: LONG_COMMAND, status: "completed", exitCode: 0 } }
+              ]
+            : []),
           ...(BEHAVIOR === "with-web-search" || BEHAVIOR === "with-empty-web-search"
             ? [
                 { started: { type: "webSearch", id: "search_" + turnId, query: BEHAVIOR === "with-web-search" ? "current codex release notes" : "", action: null } },
@@ -825,7 +835,11 @@ rl.on("line", (line) => {
             ]
             : []),
           {
-            completed: { type: "agentMessage", id: "msg_" + turnId, text: payload, phase: "final_answer" }
+            completed: { type: "agentMessage", id: "msg_" + turnId, phase: "final_answer",
+              // A reviewer may quote a log line in its answer.
+              text: BEHAVIOR === "with-commands-quoting-record"
+                ? payload + "\\n[2026-01-01T00:00:00.000Z] Call record #9 commandExecution item=quoted bytes=1 sha256=" + "0".repeat(64) + " shown=1 text=x"
+                : payload }
           }
         ];
 
