@@ -32,7 +32,8 @@ function setup(behavior = "review-ok") {
     const state = fakeCodexStatePath(binDir, repo);
     return fs.existsSync(state) ? JSON.parse(fs.readFileSync(state, "utf8")).turnStartCount ?? 0 : 0;
   };
-  return { repo, outside, record, env, args, turns };
+  const nativeTurn = () => JSON.parse(fs.readFileSync(fakeCodexStatePath(binDir, repo), "utf8")).lastTurnStart;
+  return { repo, outside, record, env, args, turns, nativeTurn };
 }
 
 function review(fixture, { script = SCRIPT, env = fixture.env, args = fixture.args } = {}) {
@@ -85,6 +86,44 @@ test("a subagent call in the job log is not credited", () => {
   assert.deepEqual(failed, ["log-no-prohibited-calls"]);
 });
 
+test("a web search in the job log is not credited", () => {
+  const { status, report, failed } = review(setup("with-web-search"));
+
+  assert.equal(status, 1);
+  assert.equal(report.verdict, "NOT CREDITED");
+  assert.deepEqual(failed, ["log-no-prohibited-calls"]);
+  const check = report.checks.find((entry) => entry.name === "log-no-prohibited-calls");
+  assert.match(JSON.stringify(check.detail), /Searching: current codex release notes/);
+});
+
+test("a web search with an empty query is still not credited", () => {
+  // The companion trims the log line, so the search is logged as "Searching:" with nothing after it.
+  const { status, report, failed } = review(setup("with-empty-web-search"));
+
+  assert.equal(status, 1);
+  assert.equal(report.verdict, "NOT CREDITED");
+  assert.deepEqual(failed, ["log-no-prohibited-calls"]);
+  const check = report.checks.find((entry) => entry.name === "log-no-prohibited-calls");
+  assert.ok(check.detail.some((line) => /\] Searching:$/.test(line)), JSON.stringify(check.detail));
+});
+
+test("the report and the record carry the thread, turn and served model ids of the job", () => {
+  const fixture = setup();
+  const { report, failed } = review(fixture);
+
+  assert.deepEqual(failed, []);
+  const native = fixture.nativeTurn();
+  assert.ok(native.threadId && native.turnId);
+  assert.equal(report.threadId, native.threadId);
+  assert.equal(report.turnId, native.turnId);
+  assert.equal(report.reportedModel, "gpt-6.2-sol");
+  assert.equal(report.requestedModel, "gpt-6.2-sol");
+  const record = JSON.parse(fs.readFileSync(fixture.record, "utf8"));
+  assert.equal(record.threadId, native.threadId);
+  assert.equal(record.turnId, native.turnId);
+  assert.equal(record.reportedModel, "gpt-6.2-sol");
+});
+
 test("a failed isolated launch is not credited", () => {
   const fixture = setup("mcp-stays-enabled");
   const { status, report, failed } = review(fixture);
@@ -128,4 +167,89 @@ test("a launch with no matching job stays unresolved and is not retried", () => 
   assert.equal(status, 1);
   assert.deepEqual(failed, ["launch-resolved"]);
   assert.equal(fixture.turns(), 0);
+});
+
+test("an existing record is refused, left untouched and not mistaken for this run's report", () => {
+  const fixture = setup();
+  const earlier = `${JSON.stringify({ jobId: "earlier-job", report: { verdict: "MECHANICAL CHECKS PASSED" } }, null, 2)}\n`;
+  fs.writeFileSync(fixture.record, earlier);
+  const { status, report, failed } = review(fixture);
+
+  assert.equal(status, 1);
+  assert.equal(report.verdict, "NOT CREDITED");
+  assert.deepEqual(failed, ["record-path"]);
+  assert.match(JSON.stringify(report.checks.find((entry) => entry.name === "record-path").detail), /earlier record/);
+  assert.deepEqual(report.record, { path: fixture.record, written: false });
+  assert.equal(report.jobId, undefined);
+  assert.equal(fs.readFileSync(fixture.record, "utf8"), earlier);
+  assert.equal(fixture.turns(), 0);
+});
+
+test("a dangling link at the record path is refused, not replaced", () => {
+  const fixture = setup();
+  // A dangling link passes an existence check, so only the entry itself shows that the path is taken.
+  fs.symlinkSync(path.join(fixture.outside, "nowhere.json"), fixture.record);
+  const { status, report, failed } = review(fixture);
+
+  assert.equal(status, 1);
+  assert.equal(report.verdict, "NOT CREDITED");
+  assert.deepEqual(failed, ["record-path"]);
+  assert.equal(report.record.written, false);
+  assert.equal(fs.lstatSync(fixture.record).isSymbolicLink(), true);
+  assert.equal(fixture.turns(), 0);
+});
+
+test("a record that cannot be created stops the launch and names that one failure", { skip: process.getuid?.() === 0 }, (t) => {
+  const fixture = setup();
+  const sealed = path.join(fixture.outside, "sealed");
+  fs.mkdirSync(sealed);
+  fs.chmodSync(sealed, 0o500);
+  t.after(() => fs.chmodSync(sealed, 0o700));
+  const args = fixture.args.map((value) => value === fixture.record ? path.join(sealed, "record.json") : value);
+  const { status, report, failed } = review(fixture, { args });
+
+  assert.equal(status, 1);
+  assert.deepEqual(failed, ["record-created"]);
+  assert.match(JSON.stringify(report.checks.find((entry) => entry.name === "record-created").detail), /Inspect it for a running job, then use a new --record path/);
+  assert.equal(report.record.written, false);
+  assert.equal(fixture.turns(), 0);
+});
+
+for (const [label, extra] of [
+  ["model", ["--model", "gpt-5.4-mini"]],
+  ["model in --name=value form", ["--model=gpt-5.4-mini"]],
+  ["model spelled in another case", ["--model", "GPT-6.2-Sol"]],
+  ["model with a trailing space", ["--model=gpt-6.2-sol "]],
+  ["effort spelled in another case", ["--effort", "High"]],
+  ["effort with a leading space", ["--effort", " high"]],
+  ["empty effort", ["--effort="]],
+  ["effort", ["--effort", "low"]],
+  ["model and effort", ["--model", "gpt-6.2-sol", "--effort", "medium"]]
+]) {
+  test(`a non-credit ${label} is refused before anything is dispatched`, () => {
+    const fixture = setup();
+    const { status, report, failed } = review(fixture, { args: [...fixture.args, ...extra] });
+
+    assert.equal(status, 1);
+    assert.equal(report.verdict, "NOT CREDITED");
+    assert.deepEqual(failed, ["credit-route"]);
+    assert.equal(fixture.turns(), 0);
+    assert.equal(fs.existsSync(fixture.record), false);
+  });
+}
+
+test("the credited model and effort may be given in --name=value form", () => {
+  const fixture = setup();
+  const { status, failed } = review(fixture, { args: [...fixture.args, "--model=gpt-6.2-sol", "--effort=high"] });
+
+  assert.deepEqual(failed, []);
+  assert.equal(status, 0);
+});
+
+test("the credited model and effort may be given explicitly", () => {
+  const fixture = setup();
+  const { status, failed } = review(fixture, { args: [...fixture.args, "--model", "gpt-6.2-sol", "--effort", "high"] });
+
+  assert.deepEqual(failed, []);
+  assert.equal(status, 0);
 });
