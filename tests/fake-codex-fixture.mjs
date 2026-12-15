@@ -389,6 +389,10 @@ if (args[0] !== "app-server") {
 }
 const bootState = loadState();
 bootState.appServerStarts = (bootState.appServerStarts || 0) + 1;
+// What the launched job's process tree inherited, for tests of the job environment.
+bootState.appServerEnv = Object.fromEntries(
+  Object.entries(process.env).filter(([name]) => /^xcrun_/i.test(name))
+);
 saveState(bootState);
 
 const rl = readline.createInterface({ input: process.stdin });

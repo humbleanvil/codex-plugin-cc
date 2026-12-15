@@ -7,6 +7,7 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -35,6 +36,16 @@ const NOTE =
 const PROHIBITED_LOG_LINE =
   /^\[\d{4}-\d\d-\d\dT[^\]]+\] (?:Applying \d+ file change|File changes |Calling |Running tool: |Tool |Starting subagent |Starting collaboration tool|Searching:(?:\s|$))/;
 
+// Apple's developer-tools shim (`/usr/bin/git`) keeps a lookup cache and rewrites it when it cannot find
+// a valid one. Inside the read-only review sandbox it cannot find the user cache directory, falls back to
+// `/tmp/xcrun_db-*` and is denied every time. The shim reads its cache path from `xcrun_db` and skips the
+// cache when `xcrun_nocache` is set (it then writes anyway), so the job gets a cache the launcher warmed
+// beforehand and only has to read. Only `git` is warmed: other shims (`python3`, `make`, `clang`) keep
+// their own entries and still report the denial.
+const XCRUN_CACHE_ENV = "xcrun_db";
+const XCRUN_NO_CACHE_ENV = "xcrun_nocache";
+const XCRUN_SHIM_GIT = "/usr/bin/git";
+
 const checks = [];
 
 function check(name, passed, detail) {
@@ -45,6 +56,60 @@ function check(name, passed, detail) {
 function git(cwd, args) {
   const result = spawnSync("git", ["--no-optional-locks", ...args], { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   return result.status === 0 ? result.stdout.trim() : null;
+}
+
+function withoutXcrunOverrides(env) {
+  const result = { ...env };
+  delete result[XCRUN_CACHE_ENV];
+  delete result[XCRUN_NO_CACHE_ENV];
+  return result;
+}
+
+// One new per-job directory holding a warmed shim cache. It is never writable by the job: the sandbox
+// only reads it. Returns { dir, file }, or { reason } (and no directory is left) when no cache was made.
+function prepareShimCache() {
+  if (process.platform !== "darwin") return { reason: `not macOS (${process.platform})` };
+  if (!fs.existsSync(XCRUN_SHIM_GIT)) return { reason: `${XCRUN_SHIM_GIT} is missing` };
+  let dir;
+  try {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "final-review-xcrun-"));
+  } catch (error) {
+    return { reason: `could not create the cache directory: ${error.message}` };
+  }
+  const file = path.join(dir, "xcrun_db");
+  const warmed = spawnSync(XCRUN_SHIM_GIT, ["--version"], {
+    env: { ...withoutXcrunOverrides(process.env), [XCRUN_CACHE_ENV]: file },
+    stdio: ["ignore", "ignore", "pipe"],
+    encoding: "utf8",
+    timeout: 30_000
+  });
+  let reason = null;
+  try {
+    if (warmed.status !== 0) {
+      const detail = (warmed.stderr ?? "").trim().split("\n")[0].slice(0, 200) || warmed.error?.message || "";
+      reason = `the warm-up ended with ${warmed.status === null ? `signal ${warmed.signal ?? "unknown"}` : `status ${warmed.status}`}${detail ? `: ${detail}` : ""}`;
+    } else if (!fs.lstatSync(file).isFile() || fs.statSync(file).size === 0) {
+      reason = "the warm-up wrote no cache file";
+    }
+  } catch {
+    reason = "the warm-up wrote no cache file";
+  }
+  if (reason) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    return { reason };
+  }
+  return { dir, file };
+}
+
+// The environment every companion call, and so the job's broker, app-server and shell, starts with.
+// With a cache, the two shim variables are ours: an inherited value is dropped, never passed on.
+// Without one, the environment is passed on as it came.
+function jobEnvironment(context) {
+  const env = context.shimCache?.file ? withoutXcrunOverrides(process.env) : { ...process.env };
+  if (context.shimCache?.file) env[XCRUN_CACHE_ENV] = context.shimCache.file;
+  // The job is stamped from this variable alone, so set it even when only Claude's is present.
+  env[SESSION_ID_ENV] = context.sessionId;
+  return env;
 }
 
 function inspectSource(cwd, base) {
@@ -128,8 +193,7 @@ function writeRecord(file, record) {
 function companion(context, args, timeoutMs) {
   const result = spawnSync(process.execPath, [COMPANION, ...args, "--cwd", context.cwd, "--json"], {
     cwd: context.cwd,
-    // The job is stamped from this variable alone, so set it even when only Claude's is present.
-    env: { ...process.env, [SESSION_ID_ENV]: context.sessionId },
+    env: jobEnvironment(context),
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
     timeout: Math.ceil(timeoutMs)
@@ -298,12 +362,17 @@ async function main() {
     options = parseOptions(process.argv.slice(2));
     context = preflight(options);
     if (context) {
+      const shimCache = prepareShimCache();
+      context.shimCache = shimCache;
       const stateEnv = Object.fromEntries([STATE_DIR_ENV, "CODEX_COMPANION_TRUST_PROFILE"]
         .filter((name) => process.env[name] !== undefined)
         .map((name) => [name, process.env[name]]));
       const launchRecord = {
         sessionId: context.sessionId,
         stateEnv,
+        // Recorded with the job and, when a cache was made, kept after it: one small file. When none was
+        // made, the reason is here and in the printed report; the job then runs with the inherited environment.
+        jobEnv: shimCache.file ? { [XCRUN_CACHE_ENV]: shimCache.file } : { [XCRUN_CACHE_ENV]: null, reason: shimCache.reason },
         taskKey: `final-review-${options.head.slice(0, 12)}-${randomUUID()}`,
         cwd: context.cwd,
         base: options.base,
@@ -317,6 +386,8 @@ async function main() {
         fs.writeFileSync(options.record, `${JSON.stringify(launchRecord, null, 2)}\n`, { mode: 0o600, flag: "wx" });
         record = launchRecord;
       } catch (error) {
+        // No job was launched, so the cache directory made for it is not needed.
+        if (shimCache.dir) fs.rmSync(shimCache.dir, { recursive: true, force: true });
         check("record-created", false, `${options.record} could not be created exclusively (${error.code ?? error.message}); nothing was launched. If the file now exists it may be partial (for example after ENOSPC) or from a crashed run: it has no jobId before the launch, and every retry on this path is refused as an earlier record. Inspect it for a running job, then use a new --record path.`);
       }
     }
@@ -345,7 +416,9 @@ async function main() {
       requestedModel: record.model,
       ...(record.reportedModel ? { reportedModel: record.reportedModel } : {}),
       requestedEffort: record.effort,
-      ...(record.logAccounting ? { logAccounting: record.logAccounting } : {})
+      ...(record.logAccounting ? { logAccounting: record.logAccounting } : {}),
+      // Information, not a check: where the shim cache is, or why none was made.
+      jobEnv: record.jobEnv
     } : {}),
     // Whether this run's report is stored at the record path. When it is not, whatever is there is not this run's.
     ...(options ? { record: { path: options.record, written: Boolean(record) } } : {}),
