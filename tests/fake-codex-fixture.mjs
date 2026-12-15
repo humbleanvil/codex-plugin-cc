@@ -786,6 +786,12 @@ rl.on("line", (line) => {
         }
 
         const items = [
+          ...(BEHAVIOR === "with-web-search"
+            ? [
+                { started: { type: "webSearch", id: "search_" + turnId, query: "current codex release notes", action: null } },
+                { completed: { type: "webSearch", id: "search_" + turnId, query: "current codex release notes", action: null } }
+              ]
+            : []),
           ...(BEHAVIOR === "with-reasoning"
             ? [
                 {
