@@ -46,6 +46,7 @@ import path from "node:path";
 import { readJsonFile } from "./fs.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
 import { loadBrokerSession } from "./broker-lifecycle.mjs";
+import { toolCallOf } from "./job-log-accounting.mjs";
 import { binaryAvailable } from "./process.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
@@ -218,6 +219,15 @@ function emitProgress(onProgress, message, phase = null, extra = {}) {
     return;
   }
   onProgress({ message, phase, ...extra });
+}
+
+// Tells the job log about a tool call so it can record the call in full and count it. The log counts an
+// item once, whichever of its started or completed notifications arrives first.
+function emitToolCall(onProgress, item, threadId, turnId) {
+  const toolCall = toolCallOf(item, { threadId, turnId });
+  if (onProgress && toolCall) {
+    onProgress({ message: "", toolCall });
+  }
 }
 
 function emitLogEvent(onProgress, options = {}) {
@@ -569,6 +579,7 @@ function applyTurnNotification(state, message) {
       break;
     case "item/started":
       recordItem(state, message.params.item, "started", message.params.threadId ?? null, message.params.turnId ?? null);
+      emitToolCall(state.onProgress, message.params.item, message.params.threadId ?? null, message.params.turnId ?? null);
       {
         const update = describeStartedItem(state, message.params.item);
         emitProgress(state.onProgress, update?.message, update?.phase ?? null);
@@ -576,6 +587,7 @@ function applyTurnNotification(state, message) {
       break;
     case "item/completed":
       recordItem(state, message.params.item, "completed", message.params.threadId ?? null, message.params.turnId ?? null);
+      emitToolCall(state.onProgress, message.params.item, message.params.threadId ?? null, message.params.turnId ?? null);
       {
         const update = describeCompletedItem(state, message.params.item);
         emitProgress(state.onProgress, update?.message, update?.phase ?? null);

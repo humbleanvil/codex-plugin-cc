@@ -9,7 +9,8 @@ import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
+import { stopBrokersIn } from "./broker-teardown.mjs";
+import { buildEnv, installFakeCodex, trackBrokerStateDir } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 
 const server = fileURLToPath(new URL("../plugins/codex/scripts/bridge-mcp.mjs", import.meta.url));
@@ -60,6 +61,7 @@ function fixture(t, behavior, isolatedNative = false) {
   };
   delete env.CODEX_COMPANION_APP_SERVER_ENDPOINT;
   const clients = new Set();
+  trackBrokerStateDir(stateDir);
 
   function lifecycle(event, cwd = repo, session = "session-a") {
     const result = run(process.execPath, [hook, event], {
@@ -148,13 +150,19 @@ function fixture(t, behavior, isolatedNative = false) {
   }
 
   t.after(async () => {
-    await Promise.all([...clients].map(child => new Promise(resolve => {
-      if (child.exitCode !== null || child.signalCode !== null) return resolve();
-      child.once("close", resolve);
-      child.kill();
-    })));
-    for (const cwd of [repo, other, unrelated]) if (fs.existsSync(cwd)) shutdown(cwd);
-    fs.rmSync(root, { force: true, recursive: true, maxRetries: 3, retryDelay: 100 });
+    try {
+      await Promise.all([...clients].map(child => new Promise(resolve => {
+        if (child.exitCode !== null || child.signalCode !== null) return resolve();
+        child.once("close", resolve);
+        child.kill();
+      })));
+      // Not redundant with the hook in fake-codex-fixture: that one runs while the clients and their detached
+      // workers are still alive, and a worker can bring a broker up after it. This runs once the clients are gone.
+      // Brokers are stopped from the store's own record, and the directory is removed even if one resists.
+      await stopBrokersIn([stateDir]);
+    } finally {
+      fs.rmSync(root, { force: true, recursive: true, maxRetries: 3, retryDelay: 100 });
+    }
   });
   const fakeStateFile = path.join(binDir, "fake-codex-state.json");
   return { root, repo, other, unrelated, stateDir, lifecycle, connect, grant, shutdown, env, fakeStateFile,
@@ -1152,16 +1160,16 @@ function simulation(cwd, env, source) {
     import * as state from ${JSON.stringify(stateModule.href)};
     const cwd = process.cwd();
     const ownerSessionId = "session-a";
-    function admit(jobId) {
-      const session = state.getSessionOwner(cwd, ownerSessionId);
-      const scope = state.getWorktreeGrant(cwd, ownerSessionId);
-      return state.admitJob(cwd, {
+    function admit(jobId, target = cwd) {
+      const session = state.getSessionOwner(target, ownerSessionId);
+      const scope = state.getWorktreeGrant(target, ownerSessionId);
+      return state.admitJob(target, {
         requestId: jobId, taskKey: jobId, role: "reviewer", ownerSessionId,
-        ownerSessionGeneration: session.generation, worktreeRoot: cwd,
+        ownerSessionGeneration: session.generation, worktreeRoot: target,
         repositoryId: scope.repositoryId, worktreeId: scope.worktreeId,
         grantGeneration: scope.grant.grantGeneration,
-        job: { id: jobId, workspaceRoot: cwd, sessionId: ownerSessionId, permissionProfile: "read-only", write: false },
-        request: { cwd, delegated: true, prompt: "Read synthetic input." }
+        job: { id: jobId, workspaceRoot: target, sessionId: ownerSessionId, permissionProfile: "read-only", write: false },
+        request: { cwd: target, delegated: true, prompt: "Read synthetic input." }
       }).job;
     }
     ${source}
@@ -1211,6 +1219,13 @@ function ageUnsettledJob(cwd, env, id) {
   assert.equal(result.status, 0, result.stderr);
 }
 
+// Pure work, not waiting: every admit, claim and update opens and syncs the shared store, and
+// every simulation, hook and grant starts a node process. The test has nothing to wait for, so
+// its 20 s limit is only a hang guard. Under heavy CPU load the cost of that work, not a hang,
+// used to exceed it, so the work is kept to what the pagination assertions need: three unread
+// results per worktree, seeded in one process, give three pages of three, three, and one.
+const UNREAD_PER_WORKTREE = 3;
+
 test("unclaimed launch intent and older unread results survive paginated recovery", { timeout: 20_000 }, async (t) => {
   const { repo, other, env, connect, lifecycle, grant, fakeStateFile } = fixture(t);
   lifecycle("SessionStart");
@@ -1219,19 +1234,19 @@ test("unclaimed launch intent and older unread results survive paginated recover
   const disappeared = simulation(repo, env, 'admit("before-spawn"); process.exit(73);');
   assert.equal(disappeared.status, 73, disappeared.stderr);
   ageUnsettledJob(repo, env, "before-spawn");
-  for (const cwd of [repo, other]) {
-    const seeded = simulation(cwd, env, `
-      for (let i = 0; i < 7; i++) {
-        const job = admit("unread-" + ${JSON.stringify(path.basename(cwd))} + "-" + i);
+  const seeded = simulation(repo, env, `
+    for (const target of [${JSON.stringify(repo)}, ${JSON.stringify(other)}]) {
+      for (let i = 0; i < ${UNREAD_PER_WORKTREE}; i++) {
+        const job = admit("unread-" + target.split("/").pop() + "-" + i, target);
         const ownerId = "fixture-worker-" + i;
-        const claim = state.claimJob(cwd, job.id, ownerId);
+        const claim = state.claimJob(target, job.id, ownerId);
         if (!claim.claimed) throw Error("Fixture claim failed");
-        state.updateJob(cwd, job.id, { status: "completed", completedAt: new Date().toISOString(),
+        state.updateJob(target, job.id, { status: "completed", completedAt: new Date().toISOString(),
           result: { rawOutput: "retained fixture result" } }, { ownerId, ownerGeneration: claim.ownerGeneration, authoritativeTerminal: true });
       }
-    `);
-    assert.equal(seeded.status, 0, seeded.stderr);
-  }
+    }
+  `);
+  assert.equal(seeded.status, 0, seeded.stderr);
   lifecycle("SessionEnd");
   assert.match(lifecycle("SessionStart"), /before-spawn/);
   const client = await connect(other);
@@ -1239,16 +1254,17 @@ test("unclaimed launch intent and older unread results survive paginated recover
   assert.equal(page.jobs[0].jobId, "before-spawn");
   assert.equal(page.jobs[0].status, "unknown");
   const seen = new Set();
+  const expectedJobs = 1 + 2 * UNREAD_PER_WORKTREE;
   for (;;) {
     for (const job of page.jobs) {
       assert.ok(!seen.has(job.jobId), "cursor does not return the same job twice");
       seen.add(job.jobId);
     }
     if (!page.nextCursor) break;
-    assert.ok(seen.size <= 15);
+    assert.ok(seen.size <= expectedJobs);
     page = await data(client, "list", { limit: 3, cursor: page.nextCursor });
   }
-  assert.equal(seen.size, 15);
+  assert.equal(seen.size, expectedJobs);
   const settled = await data(client, "reconcile", { jobId: "before-spawn" });
   assert.equal(settled.disposition, "not-dispatched");
   assert.equal(fs.existsSync(fakeStateFile), false);

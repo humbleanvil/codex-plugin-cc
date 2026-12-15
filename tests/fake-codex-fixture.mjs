@@ -2,8 +2,28 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import process from "node:process";
+import { beforeEach } from "node:test";
 
+import { stopBrokersIn } from "./broker-teardown.mjs";
 import { writeExecutable } from "./helpers.mjs";
+
+// State directories whose brokers the running test may have started. A hook registered
+// before the test body runs first among its t.after hooks, so the state store is still
+// there to read when the brokers are stopped, and it runs even when the test fails.
+const brokerStateDirs = new Set();
+
+export function trackBrokerStateDir(stateDir) {
+  brokerStateDirs.add(path.resolve(stateDir));
+  return stateDir;
+}
+
+beforeEach((context) => {
+  context.after(async () => {
+    const dirs = [...brokerStateDirs];
+    brokerStateDirs.clear();
+    await stopBrokersIn(dirs);
+  });
+});
 
 export function fakeCodexStatePath(binDir, cwd, { perWorktree = false } = {}) {
   const suffix = perWorktree
@@ -27,6 +47,7 @@ const { spawn } = require("node:child_process");
 	  ? STATE_PATH_BASE + "." + crypto.createHash("sha256").update(process.cwd()).digest("hex").slice(0, 12)
 	  : STATE_PATH_BASE;
 	const BEHAVIOR = ${JSON.stringify(behavior)};
+	const LONG_COMMAND = "printf '%s' " + "x".repeat(3000) + "\\n[2026-01-01T00:00:00.000Z] Final output";
 	const interruptibleTurns = new Map();
 
 	function loadState() {
@@ -790,6 +811,21 @@ rl.on("line", (line) => {
         }
 
         const items = [
+          ...(BEHAVIOR === "with-commands" || BEHAVIOR === "with-commands-quoting-record"
+            ? [
+                { started: { type: "commandExecution", id: "cmd_short_" + turnId, command: "git status --short", status: "inProgress", exitCode: null } },
+                { completed: { type: "commandExecution", id: "cmd_short_" + turnId, command: "git status --short", status: "completed", exitCode: 0 } },
+                // Long, multi-line, and ending in text that imitates a log line.
+                { started: { type: "commandExecution", id: "cmd_long_" + turnId, command: LONG_COMMAND, status: "inProgress", exitCode: null } },
+                { completed: { type: "commandExecution", id: "cmd_long_" + turnId, command: LONG_COMMAND, status: "completed", exitCode: 0 } }
+              ]
+            : []),
+          ...(BEHAVIOR === "with-web-search" || BEHAVIOR === "with-empty-web-search"
+            ? [
+                { started: { type: "webSearch", id: "search_" + turnId, query: BEHAVIOR === "with-web-search" ? "current codex release notes" : "", action: null } },
+                { completed: { type: "webSearch", id: "search_" + turnId, query: BEHAVIOR === "with-web-search" ? "current codex release notes" : "", action: null } }
+              ]
+            : []),
           ...(BEHAVIOR === "with-reasoning"
             ? [
                 {
@@ -803,7 +839,11 @@ rl.on("line", (line) => {
             ]
             : []),
           {
-            completed: { type: "agentMessage", id: "msg_" + turnId, text: payload, phase: "final_answer" }
+            completed: { type: "agentMessage", id: "msg_" + turnId, phase: "final_answer",
+              // A reviewer may quote a log line in its answer.
+              text: BEHAVIOR === "with-commands-quoting-record"
+                ? payload + "\\n[2026-01-01T00:00:00.000Z] Call record #9 commandExecution item=quoted bytes=1 sha256=" + "0".repeat(64) + " shown=1 text=x"
+                : payload }
           }
         ];
 
@@ -923,6 +963,7 @@ export function buildEnv(binDir) {
   const stateRootDir = path.join(binDir, "codex-companion-state");
   process.env.CLAUDE_PLUGIN_DATA = pluginDataDir;
   process.env.CODEX_COMPANION_STATE_DIR = stateRootDir;
+  trackBrokerStateDir(stateRootDir);
   return {
     ...process.env,
     PATH: `${binDir}${sep}${process.env.PATH}`,
