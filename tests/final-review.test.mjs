@@ -273,8 +273,8 @@ test("a review's shell commands are recorded in full and the job's log accountin
   const log = fs.readFileSync(report.logFile, "utf8");
   const records = log.split("\n").filter((line) => line.includes("Call record #"));
   assert.equal(records.length, 2);
-  assert.match(records[0], /Call record #1 commandExecution item=cmd_short_\S+ bytes=18 sha256=[a-f0-9]{64} shown=18 text="git status --short"$/);
-  assert.match(records[1], /Call record #2 commandExecution item=cmd_long_\S+ bytes=\d{4} sha256=[a-f0-9]{64} shown=2048 text=/);
+  assert.match(records[0], /Call record #1 commandExecution item="cmd_short_[^"]+" bytes=18 sha256=[a-f0-9]{64} shown=18 text="git status --short"$/);
+  assert.match(records[1], /Call record #2 commandExecution item="cmd_long_[^"]+" bytes=\d{4} sha256=[a-f0-9]{64} shown=2048 text=/);
 });
 
 test("a job whose log lost a tool call is not credited, even if the rest of the log looks clean", () => {

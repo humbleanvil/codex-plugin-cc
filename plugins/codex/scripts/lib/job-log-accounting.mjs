@@ -57,12 +57,20 @@ export function toolCallOf(item, ids = {}) {
   };
 }
 
-// One line per call. The text is JSON-quoted, so a command that contains a newline or something that
-// looks like a log line cannot forge another entry; the hash and byte count cover the whole text.
+// JSON, with the characters that JSON leaves raw but that a reader may treat as a line break (the regex
+// `^` with the m flag, and line splitters, break on U+2028 and U+2029; U+0085 is escaped for safety) written as escapes.
+function quote(text) {
+  return JSON.stringify(text).replace(/[\u{85}\u{2028}\u{2029}]/gu, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+// One line per call. The text and the item id are quoted, so a command or id that contains a newline, a
+// line separator or something that looks like a log line cannot forge another entry; the hash and byte
+// count cover the whole text.
 export function formatCallRecord(sequence, call) {
   const shown = Array.from(call.text).slice(0, CALL_TEXT_SHOWN_CHARS).join("");
   const sha256 = createHash("sha256").update(call.text, "utf8").digest("hex");
-  return `Call record #${sequence} ${call.kind} item=${call.itemId ?? "-"} bytes=${Buffer.byteLength(call.text, "utf8")} sha256=${sha256} shown=${Array.from(shown).length} text=${JSON.stringify(shown)}`;
+  const item = call.itemId === null ? "-" : quote(call.itemId);
+  return `Call record #${sequence} ${call.kind} item=${item} bytes=${Buffer.byteLength(call.text, "utf8")} sha256=${sha256} shown=${Array.from(shown).length} text=${quote(shown)}`;
 }
 
 const books = new Map();
