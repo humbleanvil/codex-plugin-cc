@@ -279,7 +279,10 @@ async function review(options, context, record) {
     accounting && accounting.complete === true && accounting.toolCallsDropped === 0 && accounting.linesDropped === 0 &&
       accounting.toolCallsSeen === accounting.toolCallsLogged,
     accounting ?? "the job record has no log accounting");
-  const sequences = [...(log.bytes?.toString("utf8") ?? "").matchAll(/^\[[^\]\n]+\] Call record #(\d+) /gm)].map((match) => Number(match[1]));
+  // Only the part the plugin wrote while the job ran: the answer after the "Final output" header is the
+  // reviewer's text, and a call record quoted in it must not count.
+  const progressLog = (log.bytes?.toString("utf8") ?? "").split(/^\[[^\]\n]+\] Final output$/m)[0];
+  const sequences = [...progressLog.matchAll(/^\[[^\]\n]+\] Call record #(\d+) /gm)].map((match) => Number(match[1]));
   check("log-call-records",
     accounting && sequences.length === accounting.toolCallsLogged && sequences.every((number, index) => number === index + 1),
     { recordsInLog: sequences.length, toolCallsLogged: accounting?.toolCallsLogged ?? null });

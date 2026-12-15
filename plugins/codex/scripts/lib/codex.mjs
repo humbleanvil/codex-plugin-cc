@@ -223,8 +223,8 @@ function emitProgress(onProgress, message, phase = null, extra = {}) {
 
 // Tells the job log about a tool call so it can record the call in full and count it. The log counts an
 // item once, whichever of its started or completed notifications arrives first.
-function emitToolCall(onProgress, item) {
-  const toolCall = toolCallOf(item);
+function emitToolCall(onProgress, item, threadId, turnId) {
+  const toolCall = toolCallOf(item, { threadId, turnId });
   if (onProgress && toolCall) {
     onProgress({ message: "", toolCall });
   }
@@ -579,7 +579,7 @@ function applyTurnNotification(state, message) {
       break;
     case "item/started":
       recordItem(state, message.params.item, "started", message.params.threadId ?? null, message.params.turnId ?? null);
-      emitToolCall(state.onProgress, message.params.item);
+      emitToolCall(state.onProgress, message.params.item, message.params.threadId ?? null, message.params.turnId ?? null);
       {
         const update = describeStartedItem(state, message.params.item);
         emitProgress(state.onProgress, update?.message, update?.phase ?? null);
@@ -587,7 +587,7 @@ function applyTurnNotification(state, message) {
       break;
     case "item/completed":
       recordItem(state, message.params.item, "completed", message.params.threadId ?? null, message.params.turnId ?? null);
-      emitToolCall(state.onProgress, message.params.item);
+      emitToolCall(state.onProgress, message.params.item, message.params.threadId ?? null, message.params.turnId ?? null);
       {
         const update = describeCompletedItem(state, message.params.item);
         emitProgress(state.onProgress, update?.message, update?.phase ?? null);

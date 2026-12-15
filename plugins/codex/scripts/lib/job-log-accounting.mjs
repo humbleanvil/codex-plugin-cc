@@ -22,7 +22,9 @@ function jsonText(value) {
 }
 
 // The full text that identifies what a tool call did, or null when the item is not a tool call.
-export function toolCallOf(item) {
+// `ids` ({ threadId, turnId }) says whose item it is: item ids are only unique within a turn, and
+// subagent threads report their own.
+export function toolCallOf(item, ids = {}) {
   if (!item || typeof item !== "object" || !TOOL_ITEM_TYPES.has(item.type)) return null;
   let text;
   switch (item.type) {
@@ -45,7 +47,14 @@ export function toolCallOf(item) {
     default:
       text = `${jsonText(item.tool)} ${jsonText(item.prompt)}`.trim();
   }
-  return { kind: item.type, itemId: typeof item.id === "string" && item.id ? item.id : null, text };
+  const itemId = typeof item.id === "string" && item.id ? item.id : null;
+  return {
+    kind: item.type,
+    itemId,
+    // The identity of the call for counting it once: thread, turn and item together. Null when the item has no id.
+    key: itemId ? `${ids.threadId ?? ""}:${ids.turnId ?? ""}:${itemId}` : null,
+    text
+  };
 }
 
 // One line per call. The text is JSON-quoted, so a command that contains a newline or something that
@@ -80,9 +89,9 @@ export function noteLine(logFile, written) {
 // number, or null when this item was already counted.
 export function noteToolCallSeen(logFile, call) {
   const book = bookFor(logFile);
-  if (call.itemId) {
-    if (book.seenItems.has(call.itemId)) return null;
-    book.seenItems.add(call.itemId);
+  if (call.key) {
+    if (book.seenItems.has(call.key)) return null;
+    book.seenItems.add(call.key);
   }
   book.toolCallsSeen += 1;
   return book.toolCallsSeen;
@@ -109,8 +118,4 @@ export function snapshotLogAccounting(logFile) {
 export function describeIncompleteLog(accounting) {
   if (!accounting || typeof accounting !== "object" || accounting.complete !== false) return null;
   return `Job log incomplete: ${accounting.toolCallsDropped} of ${accounting.toolCallsSeen} tool calls and ${accounting.linesDropped} lines were not recorded.`;
-}
-
-export function forgetLogAccounting(logFile) {
-  if (logFile) books.delete(path.resolve(logFile));
 }

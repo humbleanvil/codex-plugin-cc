@@ -308,3 +308,13 @@ test("accounting that disagrees with the call records in the log is not credited
   assert.equal(status, 1);
   assert.deepEqual(failed, ["log-call-records"]);
 });
+
+test("a call record quoted in the reviewer's answer is not counted as one the plugin wrote", () => {
+  const fixture = setup("with-commands-quoting-record");
+  const { status, report, failed } = review(fixture);
+
+  assert.match(report.answer, /Call record #9 commandExecution item=quoted/);
+  assert.deepEqual(failed, []);
+  assert.equal(status, 0);
+  assert.equal(report.logAccounting.toolCallsLogged, 2);
+});

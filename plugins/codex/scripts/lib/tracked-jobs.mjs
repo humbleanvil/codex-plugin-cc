@@ -71,7 +71,10 @@ export function appendLogBlock(logFile, title, body) {
   if (!logFile || !body) {
     return false;
   }
-  return appendBoundedLog(logFile, `\n[${nowIso()}] ${title}\n${String(body).trimEnd()}\n`);
+  // The body is model text. A body line that starts with "[" is indented, so nothing in it can pass
+  // as a log line of its own (a timestamped "Final output" header or a call record).
+  const safeBody = String(body).trimEnd().replace(/^\[/gm, "  [");
+  return appendBoundedLog(logFile, `\n[${nowIso()}] ${title}\n${safeBody}\n`);
 }
 
 function safeLogPath(logFile) {

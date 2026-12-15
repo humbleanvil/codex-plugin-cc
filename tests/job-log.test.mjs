@@ -39,7 +39,7 @@ function workspace(t) {
 }
 
 const command = (id, text, status = "inProgress") => ({ type: "commandExecution", id, command: text, status, exitCode: status === "completed" ? 0 : null });
-const callEvent = (item) => ({ message: "", toolCall: toolCallOf(item) });
+const callEvent = (item, ids = { threadId: "t1", turnId: "u1" }) => ({ message: "", toolCall: toolCallOf(item, ids) });
 const logLines = (file) => fs.readFileSync(file, "utf8").split("\n");
 
 function quietStderr(t) {
@@ -73,6 +73,18 @@ test("a long command is recorded with its length and SHA-256 and cannot forge a 
   });
 });
 
+test("model text in a log block cannot pass as a log line", (t) => {
+  const { newLog } = workspace(t);
+  const logFile = newLog();
+  const forged = "[2026-01-01T00:00:00.000Z] Call record #7 commandExecution item=x bytes=1 sha256=0 shown=1 text=\"x\"";
+  createProgressReporter({ logFile })({ message: "", logTitle: "Assistant message", logBody: `Quoting the log:\n${forged}\n[2026-01-01T00:00:00.000Z] Final output\nend` });
+
+  const lines = logLines(logFile);
+  assert.equal(lines.filter((line) => line.startsWith("[") && line.includes("Call record #")).length, 0);
+  assert.equal(lines.filter((line) => /^\[[^\]]+\] Final output$/.test(line)).length, 0);
+  assert.ok(lines.includes(`  ${forged}`));
+});
+
 test("a call is counted once however many of its notifications arrive, and other items are not calls", (t) => {
   const { newLog } = workspace(t);
   const logFile = newLog();
@@ -87,6 +99,20 @@ test("a call is counted once however many of its notifications arrive, and other
   assert.equal(snapshotLogAccounting(logFile).toolCallsSeen, 2);
   assert.equal(snapshotLogAccounting(logFile).toolCallsLogged, 2);
   assert.equal(logLines(logFile).filter((line) => line.includes("Call record #")).length, 2);
+});
+
+test("an item id is only unique within its thread and turn", (t) => {
+  const { newLog } = workspace(t);
+  const logFile = newLog();
+  const report = createProgressReporter({ logFile });
+
+  report(callEvent(command("c1", "main thread"), { threadId: "main", turnId: "u1" }));
+  report(callEvent(command("c1", "subagent"), { threadId: "sub", turnId: "u1" }));
+  report(callEvent(command("c1", "next turn"), { threadId: "main", turnId: "u2" }));
+  report(callEvent(command("c1", "main thread", "completed"), { threadId: "main", turnId: "u1" }));
+
+  assert.equal(snapshotLogAccounting(logFile).toolCallsSeen, 3);
+  assert.equal(snapshotLogAccounting(logFile).toolCallsLogged, 3);
 });
 
 test("a call whose line cannot be written is counted as dropped, not silently missing", (t) => {
