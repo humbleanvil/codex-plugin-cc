@@ -796,6 +796,12 @@ rl.on("line", (line) => {
                 { completed: { type: "commandExecution", id: "cmd_long_" + turnId, command: LONG_COMMAND, status: "completed", exitCode: 0 } }
               ]
             : []),
+          ...(BEHAVIOR === "with-web-search" || BEHAVIOR === "with-empty-web-search"
+            ? [
+                { started: { type: "webSearch", id: "search_" + turnId, query: BEHAVIOR === "with-web-search" ? "current codex release notes" : "", action: null } },
+                { completed: { type: "webSearch", id: "search_" + turnId, query: BEHAVIOR === "with-web-search" ? "current codex release notes" : "", action: null } }
+              ]
+            : []),
           ...(BEHAVIOR === "with-reasoning"
             ? [
                 {

@@ -29,9 +29,11 @@ const NOTE =
   "a person or agent must read the answer and compare it with the job log before recording a disposition. " +
   "The result has not been acknowledged.";
 
-// Progress lines the companion writes for calls a final review must not make.
+// Progress lines the companion writes for calls a final review must not make: file changes,
+// MCP and dynamic tools, subagents and collaboration tools, and web searches ("Searching: ..."; the
+// companion trims the line, so a search with an empty query is just "Searching:").
 const PROHIBITED_LOG_LINE =
-  /^\[\d{4}-\d\d-\d\dT[^\]]+\] (?:Applying \d+ file change|File changes |Calling |Running tool: |Tool |Starting subagent |Starting collaboration tool)/;
+  /^\[\d{4}-\d\d-\d\dT[^\]]+\] (?:Applying \d+ file change|File changes |Calling |Running tool: |Tool |Starting subagent |Starting collaboration tool|Searching:(?:\s|$))/;
 
 const checks = [];
 
@@ -56,6 +58,10 @@ function inspectSource(cwd, base) {
 function isInside(parent, child) {
   const relative = path.relative(parent, child);
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+function lstatOrNull(file) {
+  try { return fs.lstatSync(file); } catch { return null; }
 }
 
 function parseOptions(argv) {
@@ -83,6 +89,9 @@ function parseOptions(argv) {
 function preflight(options) {
   const stateDir = process.env[STATE_DIR_ENV];
   check("state-dir-unset-or-absolute", stateDir === undefined || path.isAbsolute(stateDir), `${STATE_DIR_ENV}=${stateDir}`);
+  // Refused here, so a review that could never be credited is not dispatched at all.
+  check("credit-route", options.model === CREDIT_ROUTE.model && options.effort === CREDIT_ROUTE.effort,
+    `a credited final review uses model ${CREDIT_ROUTE.model} at effort ${CREDIT_ROUTE.effort}; got ${options.model} at ${options.effort}`);
 
   const identity = inspectSessionIdentity();
   const sessionId = resolveSessionId();
@@ -99,9 +108,13 @@ function preflight(options) {
 
   check("prompt-file", fs.existsSync(options.promptFile) && fs.readFileSync(options.promptFile, "utf8").trim(), options.promptFile);
   const recordDir = path.dirname(options.record);
-  const recordUsable = fs.existsSync(recordDir) && !fs.existsSync(options.record) &&
+  // lstat, not exists: a dangling link is an entry too, and an earlier record is never reused or replaced.
+  const earlierRecord = fs.existsSync(recordDir) && Boolean(lstatOrNull(options.record));
+  const recordUsable = fs.existsSync(recordDir) && !earlierRecord &&
     !isInside(cwd, path.join(fs.realpathSync(recordDir), path.basename(options.record)));
-  check("record-path", recordUsable, "--record must be a new file, in an existing directory outside the worktree");
+  check("record-path", recordUsable, earlierRecord
+    ? `an earlier record exists at ${options.record}; it was left untouched and is not this run's report. Use a new --record path.`
+    : "--record must be a new file, in an existing directory outside the worktree");
 
   return checks.every((entry) => entry.passed) ? { cwd, sessionId } : null;
 }
@@ -242,6 +255,12 @@ async function review(options, context, record) {
 
   const { value, error } = companion(context, ["result", record.jobId], 120_000);
   if (!check("result-read", value?.storedJob, error)) return null;
+  // The ids the job record holds, kept in the report and the record so a reader can find the native thread and turn.
+  const stored = value.storedJob;
+  if (typeof stored.threadId === "string" && stored.threadId) record.threadId = stored.threadId;
+  if (typeof stored.turnId === "string" && stored.turnId) record.turnId = stored.turnId;
+  const servedModel = stored.result?.nativeSelection?.model;
+  if (typeof servedModel === "string" && servedModel) record.reportedModel = servedModel;
   const answer = checkResult(context, options, record, value.storedJob);
 
   record.logFile = value.storedJob.logFile ?? job.logFile ?? record.logFile;
@@ -279,7 +298,7 @@ async function main() {
       const stateEnv = Object.fromEntries([STATE_DIR_ENV, "CODEX_COMPANION_TRUST_PROFILE"]
         .filter((name) => process.env[name] !== undefined)
         .map((name) => [name, process.env[name]]));
-      record = {
+      const launchRecord = {
         sessionId: context.sessionId,
         stateEnv,
         taskKey: `final-review-${options.head.slice(0, 12)}-${randomUUID()}`,
@@ -289,8 +308,16 @@ async function main() {
         model: options.model,
         effort: options.effort
       };
-      // Exclusive create: an earlier launch's recovery details are never overwritten.
-      fs.writeFileSync(options.record, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+      // Exclusive create: an earlier record is never overwritten, and a run that did not create
+      // the record never writes to it, so a reader of that path cannot take an earlier report for this one's.
+      try {
+        fs.writeFileSync(options.record, `${JSON.stringify(launchRecord, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+        record = launchRecord;
+      } catch (error) {
+        check("record-created", false, `${options.record} could not be created exclusively (${error.code ?? error.message}); nothing was launched. If the file now exists it may be partial (for example after ENOSPC) or from a crashed run: it has no jobId before the launch, and every retry on this path is refused as an earlier record. Inspect it for a running job, then use a new --record path.`);
+      }
+    }
+    if (record) {
       answer = await review(options, context, record);
 
       const after = inspectSource(context.cwd, options.base);
@@ -310,10 +337,15 @@ async function main() {
       logFile: record.logFile ?? null,
       base: record.base,
       head: record.head,
+      ...(record.threadId ? { threadId: record.threadId } : {}),
+      ...(record.turnId ? { turnId: record.turnId } : {}),
       requestedModel: record.model,
+      ...(record.reportedModel ? { reportedModel: record.reportedModel } : {}),
       requestedEffort: record.effort,
       ...(record.logAccounting ? { logAccounting: record.logAccounting } : {})
     } : {}),
+    // Whether this run's report is stored at the record path. When it is not, whatever is there is not this run's.
+    ...(options ? { record: { path: options.record, written: Boolean(record) } } : {}),
     checks,
     answer
   };
@@ -322,7 +354,8 @@ async function main() {
       writeRecord(options.record, { ...record, report });
     } catch (error) {
       report.verdict = FAILED;
-      report.checks.push({ name: "record-written", passed: false, detail: error.message });
+      report.record.written = false;
+      report.checks.push({ name: "record-written", passed: false, detail: `${error.message}. record.written=false means this report is not stored; the launch-time record (jobId, if the launch got that far) is still on disk at ${options.record}.` });
     }
   }
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
