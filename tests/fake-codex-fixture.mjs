@@ -2,8 +2,28 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import process from "node:process";
+import { beforeEach } from "node:test";
 
+import { stopBrokersIn } from "./broker-teardown.mjs";
 import { writeExecutable } from "./helpers.mjs";
+
+// State directories whose brokers the running test may have started. A hook registered
+// before the test body runs first among its t.after hooks, so the state store is still
+// there to read when the brokers are stopped, and it runs even when the test fails.
+const brokerStateDirs = new Set();
+
+export function trackBrokerStateDir(stateDir) {
+  brokerStateDirs.add(path.resolve(stateDir));
+  return stateDir;
+}
+
+beforeEach((context) => {
+  context.after(async () => {
+    const dirs = [...brokerStateDirs];
+    brokerStateDirs.clear();
+    await stopBrokersIn(dirs);
+  });
+});
 
 export function fakeCodexStatePath(binDir, cwd, { perWorktree = false } = {}) {
   const suffix = perWorktree
@@ -919,6 +939,7 @@ export function buildEnv(binDir) {
   const stateRootDir = path.join(binDir, "codex-companion-state");
   process.env.CLAUDE_PLUGIN_DATA = pluginDataDir;
   process.env.CODEX_COMPANION_STATE_DIR = stateRootDir;
+  trackBrokerStateDir(stateRootDir);
   return {
     ...process.env,
     PATH: `${binDir}${sep}${process.env.PATH}`,
