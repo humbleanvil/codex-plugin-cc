@@ -527,7 +527,9 @@ test("a medium re-check with a verified full-review record passes and records it
     path: fixture.record,
     sha256: crypto.createHash("sha256").update(referenceBytes).digest("hex"),
     head: fixture.head,
-    jobId: full.report.jobId
+    jobId: full.report.jobId,
+    // The fixture's commits are empty.
+    reviewedDiff: { files: 0, added: 0, deleted: 0 }
   };
   assert.deepEqual(result.report.reference, expected);
   const record = JSON.parse(fs.readFileSync(result.record, "utf8"));
@@ -608,7 +610,21 @@ test("a tampered reference is refused", () => {
     ["a reference key in a full record", (value) => { value.reference = { head: fixture.base }; }, /^reference: a full-review record has none/],
     ["a reference key in a full report", (value) => { value.report.reference = { head: fixture.base }; }, /^report\.reference: a full-review report has none/],
     ["a record path that no longer resolves", (value) => { value.report.record.path = path.join(fixture.outside, "gone.json"); },
-      /^report\.record\.path is ".*gone\.json", which cannot be resolved \(ENOENT\); the reference is at .*: moved or copied$/],
+      /^report\.record\.path is ".*gone\.json", which cannot be read \(ENOENT\); the reference is at .*: moved or copied$/],
+    ["record model", (value) => { value.model = "gpt-other"; }, /^model: expected gpt-6\.2-sol, found "gpt-other"$/],
+    ["report requested model", (value) => { value.report.requestedModel = "gpt-other"; },
+      /^report\.requestedModel: expected gpt-6\.2-sol, found "gpt-other"$/],
+    ["report reported model", (value) => { value.report.reportedModel = "gpt-other"; },
+      /^report\.reportedModel: expected gpt-6\.2-sol, found "gpt-other"$/],
+    ["record and report bases differ", (value) => { value.report.base = fixture.head; },
+      new RegExp(`^base: record has "${fixture.base}", report has "${fixture.head}"$`)],
+    ["record and report job ids differ", (value) => { value.report.jobId = "job-other"; },
+      /^jobId: record has "[^"]+", report has "job-other"$/],
+    ["record and report session ids differ", (value) => { value.report.sessionId = "session-other"; },
+      /^sessionId: record has "session-final", report has "session-other"$/],
+    ["a record path that is not a string", (value) => { value.report.record.path = 7; }, /^report\.record\.path: expected a path, found 7$/],
+    ["a head that is not a full commit id", (value) => { value.head = "HEAD~1"; value.report.head = "HEAD~1"; },
+      /^head: expected a full commit id, found "HEAD~1"$/],
     ["report missing", (value) => { delete value.report; }, /^report: missing$/],
     ["report not written", (value) => { value.report.record.written = false; }, /^report\.record\.written: expected true, found false$/],
     ["no job id", (value) => { value.jobId = ""; value.report.jobId = ""; }, /^jobId: expected a job id, found ""$/]
@@ -625,23 +641,37 @@ test("a tampered reference is refused", () => {
     assert.equal(detail.sha256, crypto.createHash("sha256").update(fs.readFileSync(fixture.record)).digest("hex"), label);
   }
 
-  for (const [label, bytes] of [
-    ["truncated bytes", original.subarray(0, original.length - 20)],
-    ["an array", Buffer.from("[]\n")]
+  for (const [label, bytes, reason] of [
+    ["truncated bytes", original.subarray(0, original.length - 20), /^is not a JSON object: /],
+    ["an array", Buffer.from("[]\n"), /^is not a JSON object: found an array$/],
+    ["JSON null", Buffer.from("null\n"), /^is not a JSON object: found null$/]
   ]) {
     fs.writeFileSync(fixture.record, bytes);
     const result = recheck(fixture);
     assertRefused(fixture, result, ["recheck-reference"], turns);
-    assert.match(detailOf(result.report, "recheck-reference").reason, /^is not a JSON object: /, label);
+    assert.match(detailOf(result.report, "recheck-reference").reason, reason, label);
   }
+
+  // A record moved away with a symbolic link left at the path its report names: the link resolves to the
+  // same file, but it is not the file the report was written to.
+  fs.writeFileSync(fixture.record, original);
+  const moved = path.join(fixture.outside, "moved.json");
+  fs.renameSync(fixture.record, moved);
+  fs.symlinkSync(moved, fixture.record);
+  const linked = recheck(fixture, { reference: moved });
+  assertRefused(fixture, linked, ["recheck-reference"], turns);
+  assert.equal(detailOf(linked.report, "recheck-reference").reason,
+    `report.record.path "${fixture.record}" is a symbolic link; the reference is at ${moved}: moved or copied`);
+  fs.unlinkSync(fixture.record);
+  fs.renameSync(moved, fixture.record);
 
   fs.writeFileSync(fixture.record, original);
   const copy = path.join(fixture.outside, "copy.json");
   fs.copyFileSync(fixture.record, copy);
   const copied = recheck(fixture, { reference: copy });
   assertRefused(fixture, copied, ["recheck-reference"], turns);
-  assert.equal(detailOf(copied.report, "recheck-reference").reason,
-    `report.record.path is "${fixture.record}"; the reference is at ${copy}: moved or copied`);
+  assert.match(detailOf(copied.report, "recheck-reference").reason, new RegExp(
+    `^report\\.record\\.path "${fixture.record}" is device \\d+ inode \\d+; the reference read at ${copy} is device \\d+ inode \\d+: moved or copied$`));
 
   // The untouched record still verifies.
   const passed = recheck(fixture);
@@ -669,6 +699,49 @@ test("a reference at --head itself is refused", () => {
   assertRefused(fixture, result, ["recheck-reference"], 1);
   assert.equal(detailOf(result.report, "recheck-reference").reason,
     `head ${fixture.head} is --head itself; a re-check needs a commit after it`);
+});
+
+// A full review run with its own --base and --head, then one commit after it.
+function fullAt(fixture, base, head) {
+  const full = review(fixture, { args: ["--cwd", fixture.repo, "--base", base, "--head", head,
+    "--prompt-file", fixture.promptFile, "--record", fixture.record] });
+  assert.deepEqual(full.failed, []);
+  return { full, fixHead: fixture.commit("fix") };
+}
+
+test("a reference whose head equals its base, or whose base is not an ancestor of its head, is refused", () => {
+  // A full review of an empty range passes its own 33 checks; it must not cover a re-check.
+  const empty = setup();
+  fullAt(empty, empty.head, empty.head);
+  const fromEmpty = recheck(empty, { base: empty.head });
+  assertRefused(empty, fromEmpty, ["recheck-reference"], 1);
+  assert.equal(detailOf(fromEmpty.report, "recheck-reference").reason,
+    `head ${empty.head} equals its base ${empty.head}; the full review covered no change`);
+
+  // A base on another line of history: base..head is not what the full review's diff would read.
+  const side = setup();
+  const tree = run("git", ["rev-parse", `${side.base}^{tree}`], { cwd: side.repo }).stdout.trim();
+  const sideBase = run("git", ["commit-tree", tree, "-p", side.base, "-m", "side"], { cwd: side.repo }).stdout.trim();
+  assert.match(sideBase, /^[0-9a-f]{40}$/);
+  fullAt(side, sideBase, side.head);
+  const fromSide = recheck(side, { base: sideBase });
+  assertRefused(side, fromSide, ["recheck-reference"], 1);
+  assert.equal(detailOf(fromSide.report, "recheck-reference").reason,
+    `base ${sideBase} is not an ancestor of head ${side.head}; the full review did not read base..head`);
+});
+
+test("a re-check records the size of the full review's diff", () => {
+  const fixture = setup();
+  fs.writeFileSync(path.join(fixture.repo, "a.txt"), "one\ntwo\nthree\n");
+  fs.writeFileSync(path.join(fixture.repo, "b.bin"), Buffer.from([0, 1, 2, 0]));
+  assert.equal(run("git", ["add", "a.txt", "b.bin"], { cwd: fixture.repo }).status, 0);
+  const changed = fixture.commit("files");
+  fullAt(fixture, fixture.base, changed);
+  const result = recheck(fixture, { refHead: changed });
+
+  assert.deepEqual(result.failed, []);
+  assert.deepEqual(result.report.reference.reviewedDiff, { files: 2, added: 3, deleted: 0 });
+  assert.deepEqual(JSON.parse(fs.readFileSync(result.record, "utf8")).reference.reviewedDiff, { files: 2, added: 3, deleted: 0 });
 });
 
 test("a reference whose head is not a commit here is refused", () => {

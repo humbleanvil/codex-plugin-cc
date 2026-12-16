@@ -18,8 +18,9 @@ import { STATE_DIR_ENV } from "./lib/state-paths.mjs";
 import { MAX_JOB_LOG_BYTES } from "./lib/tracked-jobs.mjs";
 
 const COMPANION = fileURLToPath(new URL("./codex-companion.mjs", import.meta.url));
-// The credited route per launch mode. A full review runs at high; a re-check (--recheck-of-record) runs at
-// medium and is credited only against a verified full-review record. The mode names how the run was
+// The credit route per launch mode. A full review runs at high; a re-check (--recheck-of-record) runs at
+// medium and passes the mechanical checks only against a verified full-review record (credit itself is
+// granted by whoever reads the record, never by this launcher). The mode names how the run was
 // launched, not what the prompt asks the reviewer to read.
 const CREDIT_ROUTES = Object.freeze({
   full: Object.freeze({ model: "gpt-6.2-sol", effort: "high" }),
@@ -79,12 +80,33 @@ function git(cwd, args) {
 
 // "yes", "no", or { error } when git could not answer (an unknown commit exits 128): never read as "no".
 function isAncestor(cwd, ancestor, descendant) {
-  const result = spawnSync("git", ["--no-optional-locks", "merge-base", "--is-ancestor", ancestor, descendant],
+  const result = spawnSync("git", ["--no-optional-locks", "merge-base", "--is-ancestor", "--end-of-options", ancestor, descendant],
     { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   if (result.status === 0) return "yes";
   if (result.status === 1) return "no";
   const line = (result.stderr ?? "").trim().split("\n")[0] || result.error?.message || "no message";
   return { error: `${result.status === null ? `signal ${result.signal ?? "unknown"}` : `status ${result.status}`}: ${line}` };
+}
+
+// The size of the change between two commits, read from git: { files, added, deleted } or { error }.
+// A binary file counts as a changed file with no lines. Renames are not detected, so a moved file
+// counts as one deleted and one added file.
+function diffSize(cwd, from, to) {
+  const result = spawnSync("git", ["--no-optional-locks", "diff", "--numstat", "--no-renames", "--no-textconv", "--no-ext-diff",
+    "--end-of-options", from, to], { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  if (result.status !== 0) {
+    const line = (result.stderr ?? "").trim().split("\n")[0] || result.error?.message || "no message";
+    return { error: `${result.status === null ? `signal ${result.signal ?? "unknown"}` : `status ${result.status}`}: ${line}` };
+  }
+  const size = { files: 0, added: 0, deleted: 0 };
+  for (const line of result.stdout.split("\n")) {
+    if (!line) continue;
+    const [added, deleted] = line.split("\t");
+    size.files += 1;
+    if (added !== "-") size.added += Number(added);
+    if (deleted !== "-") size.deleted += Number(deleted);
+  }
+  return size;
 }
 
 function withoutXcrunOverrides(env) {
@@ -158,8 +180,10 @@ function lstatOrNull(file) {
   try { return fs.lstatSync(file); } catch { return null; }
 }
 
-// Reads one regular file, not through a link, of at most `max` bytes. Returns { bytes } or { reason };
-// every failure names its cause, and none is read as "no file".
+// Reads one regular file, not through a link, of at most `max` bytes. Returns { bytes, dev, ino } (the
+// identity of the descriptor that was read) or { reason }; every failure names its cause, and none is read
+// as "no file". The open does not block (a FIFO swapped in after the lstat is refused, not waited on) and
+// the descriptor must be the file the lstat saw.
 function readBoundedRegularFile(file, max) {
   let entry;
   try {
@@ -171,9 +195,12 @@ function readBoundedRegularFile(file, max) {
   if (!entry.isFile()) return { reason: "is not a regular file" };
   let fd;
   try {
-    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
     const opened = fs.fstatSync(fd);
     if (!opened.isFile()) return { reason: "is not a regular file" };
+    if (opened.dev !== entry.dev || opened.ino !== entry.ino) {
+      return { reason: `was replaced while it was opened: lstat saw device ${entry.dev} inode ${entry.ino}, the open got device ${opened.dev} inode ${opened.ino}` };
+    }
     if (opened.size > max) return { reason: `is ${opened.size} bytes; at most ${max}` };
     // One byte more than the cap, so a file that grew after the size check is still refused.
     const buffer = Buffer.alloc(max + 1);
@@ -184,7 +211,7 @@ function readBoundedRegularFile(file, max) {
       length += read;
       if (length === buffer.length) return { reason: `is more than ${max} bytes; at most ${max}` };
     }
-    return { bytes: buffer.subarray(0, length) };
+    return { bytes: buffer.subarray(0, length), dev: opened.dev, ino: opened.ino };
   } catch (error) {
     return { reason: `cannot be read: ${error.code ?? error.message}` };
   } finally {
@@ -192,22 +219,16 @@ function readBoundedRegularFile(file, max) {
   }
 }
 
-function realpathOf(file) {
-  try {
-    return { path: fs.realpathSync(file) };
-  } catch (error) {
-    return { error: error.code ?? error.message };
-  }
-}
-
 function shown(value) {
   return value === undefined ? "none" : JSON.stringify(value);
 }
 
-// The reason the reference is not a passed full-review record of this launcher for an earlier head of
-// the same worktree and base, or null. Records are unsigned: this proves the file is self-consistent and
-// at the path it was written to, not that its job ran.
-function referenceProblem(file, value, { cwd, base, head }) {
+// The reason the reference does not have the shape of a passed full-review record that this launcher
+// (1.4.3 or later) writes, for a non-empty range base..H of the same worktree and base with H an earlier
+// head, or null. `opened` is the identity of the descriptor the bytes came from. Records are unsigned:
+// this proves the file is self-consistent and is the file its report names, not that its job ran; a
+// record edited to stay self-consistent passes.
+function referenceProblem(file, opened, value, { cwd, base, head }) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return `is not a JSON object: found ${Array.isArray(value) ? "an array" : value === null ? "null" : typeof value}`;
   }
@@ -230,11 +251,18 @@ function referenceProblem(file, value, { cwd, base, head }) {
   if (typeof value.jobId !== "string" || !value.jobId) return `jobId: expected a job id, found ${shown(value.jobId)}`;
   if (report.record?.written !== true) return `report.record.written: expected true, found ${shown(report.record?.written)}`;
   if (typeof report.record.path !== "string") return `report.record.path: expected a path, found ${shown(report.record.path)}`;
-  const written = realpathOf(report.record.path);
-  const read = realpathOf(file);
-  if (read.error) return `cannot be resolved: ${read.error}`;
-  if (written.error) return `report.record.path is ${shown(report.record.path)}, which cannot be resolved (${written.error}); the reference is at ${file}: moved or copied`;
-  if (written.path !== read.path) return `report.record.path is ${shown(report.record.path)}; the reference is at ${file}: moved or copied`;
+  // The path the report names must be the file that was read (same device and inode), not a link to it.
+  // A hard link is the same file and passes.
+  let named;
+  try {
+    named = fs.lstatSync(report.record.path);
+  } catch (error) {
+    return `report.record.path is ${shown(report.record.path)}, which cannot be read (${error.code ?? error.message}); the reference is at ${file}: moved or copied`;
+  }
+  if (named.isSymbolicLink()) return `report.record.path ${shown(report.record.path)} is a symbolic link; the reference is at ${file}: moved or copied`;
+  if (named.dev !== opened.dev || named.ino !== opened.ino) {
+    return `report.record.path ${shown(report.record.path)} is device ${named.dev} inode ${named.ino}; the reference read at ${file} is device ${opened.dev} inode ${opened.ino}: moved or copied`;
+  }
   const listed = Array.isArray(report.checks) ? report.checks : [];
   for (let index = 0; index < Math.max(listed.length, FULL_RUN_CHECKS.length); index += 1) {
     const expected = FULL_RUN_CHECKS[index];
@@ -245,15 +273,22 @@ function referenceProblem(file, value, { cwd, base, head }) {
   if (value.cwd !== cwd) return `cwd: the reference reviewed ${shown(value.cwd)}; this run uses ${cwd}`;
   if (value.base !== base) return `base: the reference reviewed ${shown(value.base)}; this run uses ${base}`;
   if (typeof value.head !== "string" || !COMMIT_ID.test(value.head)) return `head: expected a full commit id, found ${shown(value.head)}`;
+  // A full review of an empty range read nothing; a re-check against it would cover base..--head at medium.
+  if (value.head === value.base) return `head ${value.head} equals its base ${value.base}; the full review covered no change`;
   if (value.head === head) return `head ${value.head} is --head itself; a re-check needs a commit after it`;
   const ancestry = isAncestor(cwd, value.head, head);
   if (ancestry === "no") return `head ${value.head} is not an ancestor of --head ${head}`;
   if (ancestry !== "yes") return `head ${value.head} is not a commit in this repository (git ${ancestry.error})`;
+  const covered = isAncestor(cwd, value.base, value.head);
+  if (covered === "no") return `base ${value.base} is not an ancestor of head ${value.head}; the full review did not read base..head`;
+  if (covered !== "yes") return `base ${value.base} is not a commit in this repository (git ${covered.error})`;
   return null;
 }
 
-// Returns { reference: { path, sha256, head, jobId } } or { detail: { path, sha256, reason } }. The bytes
-// are read once: the digest, the parse and every comparison come from the same buffer.
+// Returns { reference: { path, sha256, head, jobId, reviewedDiff } } or { detail: { path, sha256, reason } }.
+// The bytes are read once: the digest, the parse and every comparison come from the same buffer.
+// `reviewedDiff` is the size of base..head of the full review, read from git here, so a reader can see how
+// much that review covered; whether it covered the whole change is not checked here.
 function verifyRecheckReference(file, context) {
   const read = readBoundedRegularFile(file, MAX_REFERENCE_BYTES);
   if (!read.bytes) return { detail: { path: file, sha256: null, reason: read.reason } };
@@ -264,10 +299,13 @@ function verifyRecheckReference(file, context) {
   } catch (error) {
     return { detail: { path: file, sha256, reason: `is not a JSON object: ${error.message}` } };
   }
-  const reason = referenceProblem(file, value, context);
-  return reason
-    ? { detail: { path: file, sha256, reason } }
-    : { reference: { path: file, sha256, head: value.head, jobId: value.jobId } };
+  const reason = referenceProblem(file, read, value, context);
+  if (reason) return { detail: { path: file, sha256, reason } };
+  const reviewedDiff = diffSize(context.cwd, value.base, value.head);
+  if (reviewedDiff.error) {
+    return { detail: { path: file, sha256, reason: `the diff ${value.base}..${value.head} cannot be read (git ${reviewedDiff.error})` } };
+  }
+  return { reference: { path: file, sha256, head: value.head, jobId: value.jobId, reviewedDiff } };
 }
 
 function parseOptions(argv) {
