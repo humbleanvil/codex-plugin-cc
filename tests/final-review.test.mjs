@@ -25,6 +25,9 @@ function setup(behavior = "review-ok") {
     return run("git", ["rev-parse", "HEAD"], { cwd: repo }).stdout.trim();
   };
   const base = commit("base");
+  // The reviewed head changes a file, so a full review of base..head reads a non-empty diff.
+  fs.writeFileSync(path.join(repo, "head.txt"), "head\n");
+  assert.equal(run("git", ["add", "head.txt"], { cwd: repo }).status, 0);
   const head = commit("head");
   const promptFile = path.join(outside, "prompt.md");
   fs.writeFileSync(promptFile, "Give the final review.\n");
@@ -528,8 +531,8 @@ test("a medium re-check with a verified full-review record passes and records it
     sha256: crypto.createHash("sha256").update(referenceBytes).digest("hex"),
     head: fixture.head,
     jobId: full.report.jobId,
-    // The fixture's commits are empty.
-    reviewedDiff: { files: 0, added: 0, deleted: 0 }
+    // The fixture's head adds one file with one line.
+    reviewedDiff: { files: 1, added: 1, deleted: 0 }
   };
   assert.deepEqual(result.report.reference, expected);
   const record = JSON.parse(fs.readFileSync(result.record, "utf8"));
@@ -710,13 +713,31 @@ function fullAt(fixture, base, head) {
 }
 
 test("a reference whose head equals its base, or whose base is not an ancestor of its head, is refused", () => {
-  // A full review of an empty range passes its own 33 checks; it must not cover a re-check.
+  // A full review with head equal to base passes its own 33 checks; it must not cover a re-check.
   const empty = setup();
   fullAt(empty, empty.head, empty.head);
   const fromEmpty = recheck(empty, { base: empty.head });
   assertRefused(empty, fromEmpty, ["recheck-reference"], 1);
   assert.equal(detailOf(fromEmpty.report, "recheck-reference").reason,
     `head ${empty.head} equals its base ${empty.head}; the full review covered no change`);
+
+  // A head that differs from base but has the same tree reads no change: an empty commit, or a commit and its revert.
+  const emptyReason = (fixture, base, head) =>
+    `the full review read an empty diff: ${base}..${head} changes no file; a re-check against it would cover a change no high review read`;
+  const allowEmpty = setup();
+  const emptyHead = allowEmpty.commit("empty");
+  fullAt(allowEmpty, allowEmpty.head, emptyHead);
+  const fromAllowEmpty = recheck(allowEmpty, { base: allowEmpty.head, refHead: emptyHead });
+  assertRefused(allowEmpty, fromAllowEmpty, ["recheck-reference"], 1);
+  assert.equal(detailOf(fromAllowEmpty.report, "recheck-reference").reason, emptyReason(allowEmpty, allowEmpty.head, emptyHead));
+
+  const reverted = setup();
+  assert.equal(run("git", ["revert", "--no-edit", "HEAD"], { cwd: reverted.repo }).status, 0);
+  const revertHead = run("git", ["rev-parse", "HEAD"], { cwd: reverted.repo }).stdout.trim();
+  fullAt(reverted, reverted.base, revertHead);
+  const fromRevert = recheck(reverted, { refHead: revertHead });
+  assertRefused(reverted, fromRevert, ["recheck-reference"], 1);
+  assert.equal(detailOf(fromRevert.report, "recheck-reference").reason, emptyReason(reverted, reverted.base, revertHead));
 
   // A base on another line of history: base..head is not what the full review's diff would read.
   const side = setup();
@@ -736,12 +757,13 @@ test("a re-check records the size of the full review's diff", () => {
   fs.writeFileSync(path.join(fixture.repo, "b.bin"), Buffer.from([0, 1, 2, 0]));
   assert.equal(run("git", ["add", "a.txt", "b.bin"], { cwd: fixture.repo }).status, 0);
   const changed = fixture.commit("files");
+  // base..changed also holds head.txt from the fixture head: three files, four lines.
   fullAt(fixture, fixture.base, changed);
   const result = recheck(fixture, { refHead: changed });
 
   assert.deepEqual(result.failed, []);
-  assert.deepEqual(result.report.reference.reviewedDiff, { files: 2, added: 3, deleted: 0 });
-  assert.deepEqual(JSON.parse(fs.readFileSync(result.record, "utf8")).reference.reviewedDiff, { files: 2, added: 3, deleted: 0 });
+  assert.deepEqual(result.report.reference.reviewedDiff, { files: 3, added: 4, deleted: 0 });
+  assert.deepEqual(JSON.parse(fs.readFileSync(result.record, "utf8")).reference.reviewedDiff, { files: 3, added: 4, deleted: 0 });
 });
 
 test("a reference whose head is not a commit here is refused", () => {

@@ -224,7 +224,8 @@ function shown(value) {
 }
 
 // The reason the reference does not have the shape of a passed full-review record that this launcher
-// (1.4.3 or later) writes, for a non-empty range base..H of the same worktree and base with H an earlier
+// (1.4.3 or later) writes, for a range base..H (a different commit from base, and its diff must change a file; see the diff check
+// in verifyRecheckReference) of the same worktree and base with H an earlier
 // head, or null. `opened` is the identity of the descriptor the bytes came from. Records are unsigned:
 // this proves the file is self-consistent and is the file its report names, not that its job ran; a
 // record edited to stay self-consistent passes.
@@ -273,7 +274,8 @@ function referenceProblem(file, opened, value, { cwd, base, head }) {
   if (value.cwd !== cwd) return `cwd: the reference reviewed ${shown(value.cwd)}; this run uses ${cwd}`;
   if (value.base !== base) return `base: the reference reviewed ${shown(value.base)}; this run uses ${base}`;
   if (typeof value.head !== "string" || !COMMIT_ID.test(value.head)) return `head: expected a full commit id, found ${shown(value.head)}`;
-  // A full review of an empty range read nothing; a re-check against it would cover base..--head at medium.
+  // A full review with head equal to base has no commits to read; a re-check against it would cover base..--head at medium.
+  // A head that differs from base can still have an identical tree: verifyRecheckReference refuses that by the diff size.
   if (value.head === value.base) return `head ${value.head} equals its base ${value.base}; the full review covered no change`;
   if (value.head === head) return `head ${value.head} is --head itself; a re-check needs a commit after it`;
   const ancestry = isAncestor(cwd, value.head, head);
@@ -304,6 +306,10 @@ function verifyRecheckReference(file, context) {
   const reviewedDiff = diffSize(context.cwd, value.base, value.head);
   if (reviewedDiff.error) {
     return { detail: { path: file, sha256, reason: `the diff ${value.base}..${value.head} cannot be read (git ${reviewedDiff.error})` } };
+  }
+  // Identical trees (an empty commit, or a commit and its revert) give no changed file under --no-renames.
+  if (reviewedDiff.files === 0) {
+    return { detail: { path: file, sha256, reason: `the full review read an empty diff: ${value.base}..${value.head} changes no file; a re-check against it would cover a change no high review read` } };
   }
   return { reference: { path: file, sha256, head: value.head, jobId: value.jobId, reviewedDiff } };
 }
