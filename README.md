@@ -24,7 +24,7 @@ they already have.
 
 ## Install
 
-This repository is the Humble Anvil fork. This source targets bridge release 1.4.2.
+This repository is the Humble Anvil fork. This source targets bridge release 1.4.3.
 The OpenAI marketplace is a separate upstream distribution and does not provide
 this fork's packaged roles or structured model/effort selection.
 
@@ -56,11 +56,11 @@ add a second marketplace or install a parallel `codex` plugin under the same
 identity. If the registered source is upstream, use the pinned fork checkout
 above or deliberately switch the registered source before updating.
 If the fork source is pinned to a fixed older tag such as v1.1.0, refreshing
-that tag cannot deliver v1.4.2; use the pinned checkout above until you
+that tag cannot deliver v1.4.3; use the pinned checkout above until you
 deliberately select an updateable fork ref.
 
 For a first-time packaged install, use a published fork ref containing
-version 1.4.2. Pin the marketplace checkout to that branch or tag when one is
+version 1.4.3. Pin the marketplace checkout to that branch or tag when one is
 available:
 
 ```bash
@@ -69,7 +69,7 @@ available:
 ```
 
 For an existing installation whose verified source is the fork, update the
-marketplace and plugin after version 1.4.2 is available from that source:
+marketplace and plugin after version 1.4.3 is available from that source:
 
 ```bash
 # In a Claude Code session:
@@ -82,7 +82,7 @@ claude plugin update codex@openai-codex
 Start a new Claude Code session after the update to load the new package.
 
 Claude Code gives cached marketplace installs a new copy when the computed
-plugin version changes. Version 1.4.2 identifies this bridge update; confirm
+plugin version changes. Version 1.4.3 identifies this bridge update; confirm
 the fork has it before running the update. See [Anthropic's version and update
 guidance](https://code.claude.com/docs/en/plugins/host-marketplace#release-a-new-version).
 
@@ -586,6 +586,9 @@ installation. Pruning protects unresolved work and unread results. If those
 jobs fill a budget, admission within that scope stops until there is room.
 Each captured log retains up to 512 KiB.
 
+Rolling the final review launcher back to 1.4.2 drops the re-check mode: see
+**Rollback to 1.4.2** under [Final review launcher](#final-review-launcher).
+
 ## Typical Flows
 
 ### Review Before Shipping
@@ -624,13 +627,30 @@ node plugins/codex/scripts/final-review.mjs \
   --prompt-file /path/to/prompt.md --record /path/outside/the/worktree/record.json
 ```
 
-`--model` defaults to `gpt-6.2-sol`, `--effort` to `high` and `--timeout-minutes` to 60. Those two values are the only credited route: any other `--model` or `--effort` is refused in preflight (check `credit-route`) before anything is dispatched. It needs a session id in `CLAUDE_CODE_SESSION_ID` or `CODEX_COMPANION_SESSION_ID`, a clean worktree at `--head`, and a `CODEX_COMPANION_STATE_DIR` that is unset or absolute.
+A re-check of a fix after a passed full review names that review's record:
+
+```bash
+node plugins/codex/scripts/final-review.mjs \
+  --cwd /path/to/worktree --base <full-sha> --head <full-sha of the fix> \
+  --prompt-file /path/to/recheck-prompt.md --record /path/outside/the/worktree/recheck.json \
+  --recheck-of-record /path/outside/the/worktree/record.json
+```
+
+The launch mode is `full` without `--recheck-of-record` and `recheck` with it; the record and the report carry it as `mode`. The mode says how the run was launched, not what the prompt asks the reviewer to read. `--model` defaults to `gpt-6.2-sol` in both modes, `--effort` to `high` in a full review and to `medium` in a re-check, and `--timeout-minutes` to 60. Those are the only credited routes: a full review at anything but `gpt-6.2-sol` at `high`, or a re-check at anything but `gpt-6.2-sol` at `medium`, is refused in preflight (check `credit-route`) before anything is dispatched. `--effort medium` without `--recheck-of-record` is refused as in 1.4.2; `--effort high` with it is refused too (run that as a full review). `--recheck-of-record` may be given once, needs a path, and its inline form (`--recheck-of-record=<path>`) is refused if the path contains `=`; use the space form for such a path. It needs a session id in `CLAUDE_CODE_SESSION_ID` or `CODEX_COMPANION_SESSION_ID`, a clean worktree at `--head`, and a `CODEX_COMPANION_STATE_DIR` that is unset or absolute.
 
 It prints a JSON report, also stored in the record file, with a verdict of `NOT CREDITED` (exit 1) or `MECHANICAL CHECKS PASSED` (exit 0). A pass is not credit: read the printed answer for the reviewer's tool disclosures and its statement on prohibited calls, which are self-reported. The result is left unacknowledged. A job that outlives the timeout is left running, and an unresolved launch is never retried or cancelled.
 
 The report names the job. Its `threadId`, `turnId` and `reportedModel` (the model the native thread reported, next to `requestedModel` and `requestedEffort`) are read from the stored result after the check `result-read`, so a run that fails earlier (the timeout, an unresolved launch) has none of them; the record file carries the same fields. The check `log-no-prohibited-calls` fails on any file change, MCP or dynamic tool call, subagent or collaboration tool, or web search (`Searching: ...`, or a bare `Searching:` for an empty query) line in the job log.
 
 **Record path.** `--record` must name a file that does not exist yet, in an existing directory outside the worktree. A launch that finds anything there, including a dangling link, is refused in preflight (check `record-path`: an earlier record is never reused, merged or replaced, because it may be the only place that names a review still running). The refused run writes no record, so what is at that path is the earlier run's, not this one's: the printed report says so with `record: { path, written: false }`. The record is created exclusively before launch; if that fails the launch does not happen (check `record-created`). Choose a new path for a rerun. A crash or a partial write (for example a full disk) can leave the launch-time record on disk before it has a `jobId`; every retry on that path is then refused as an earlier record, so inspect that file for a running job, then use a new path. Likewise, `record.written: false` after a `record-written` failure only means this report was not stored: the launch-time record, with its `jobId` if the launch got that far, is still on disk.
+
+**Re-check reference.** In a re-check, preflight reads `--recheck-of-record` once (a regular file, not a symbolic link, at most 4 MiB, opened without blocking and checked to be the file the `lstat` saw) and checks it (check `recheck-reference`) before anything is dispatched. It must have the shape a passed full run of this launcher writes from 1.4.3 on (the version is inferred from that shape; nothing in the record names it): `mode` `full` and no `reference`; model `gpt-6.2-sol` at effort `high` in the record and the report (`requestedModel`, `requestedEffort`, `reportedModel`); verdict `MECHANICAL CHECKS PASSED`; the report's `head`, `base`, `jobId` and `sessionId` equal to the record's; `record.written: true` with `record.path` naming the file that was read (same device and inode, and not a symbolic link: a copy, or a record moved away from that path, is refused; a hard link is the same file and passes); exactly the 33 checks of a full run, in order, each passed; the same worktree root (`cwd`) and `--base` as this run; a `head` that is not its own `base`; a diff `base..head` that changes at least one file (an empty commit, or a commit followed by its revert, has identical trees and is refused: that full review read no change); a `head` that is a strict ancestor of `--head` in this repository; and a `base` that is an ancestor of that `head`. A record from 1.4.2 (it has no `mode`) or a re-check record is refused, so every re-check refers back to the full review: after a full review at H1 and a re-check at H2, a later re-check names H1's record again and reads the change from H1. The launcher counts no rounds. The prompt must contain the reference head's full commit id (check `prompt-names-reference-head`); that proves the id appears, not what the prompt asks. The prompt file is read in preflight for these checks and read again by the companion at launch, so an edit in between reaches the reviewer unchecked. A changed base or rewritten history (the reference head is no longer an ancestor) needs a new full review at `high`. A refusal names the field that failed, and a refusal that compares two values names both; a file that cannot be read names its error code and is never treated as "no reference". Unknown extra keys in the reference are accepted.
+
+The re-check's record and report carry `reference: { path, sha256, head, jobId, reviewedDiff }`. `sha256` is of the bytes that were checked. `reviewedDiff` is `{ files, added, deleted }` for the full review's `base..head`, read from git at verification (never `files: 0`, which is refused; renames are not detected; a binary file counts as a file with no lines), so a reader can see how much the full review covered. The launcher cannot check that the full review covered the whole change (a reference at an early head that read little of it passes): that stays the lead's check under the eonwright rule, and the lead records the full review record's sha256 and the head it covered. Session ids are not compared, so a re-check may run in a new session. A passed re-check reports 35 checks: the 33 of a full run with `recheck-reference` and `prompt-names-reference-head` after `prompt-file`.
+
+**Unsigned records.** Records are unsigned. A reference record is accepted on its own bytes: the check proves the file is self-consistent and is the file its report names, not that its job ran, and a record edited to stay self-consistent (for example a failed full review edited to a pass) passes. Whoever launches the re-check must record the full review's record sha256 (as the receipt) when the full review runs, and compare it with the re-check's `reference.sha256`; without that receipt the digest only shows an edit made after the re-check. The launcher does not cross-check the referenced job through the companion. The launcher never grants credit: the eonwright workflow does, after reading the record.
+
+**Rollback to 1.4.2.** 1.4.2 (`be75a74b`) does not know `--recheck-of-record`: it reads the option as an unexpected argument and refuses the run before anything is dispatched (check `launcher-completed`). After a rollback every round is a full review at `high`. No state needs changing; a 1.4.3 re-check record stays on disk and is not read by 1.4.2.
 
 On macOS the review sandbox has no writable directory, and Apple's developer-tools shim (`/usr/bin/git`) tries to rewrite its lookup cache at `/tmp/xcrun_db-*` on every call, which produced `git: error: couldn't create cache file '/tmp/xcrun_db-...' (errno=Operation not permitted)` in the job. The launcher now warms that cache once, for `git` only, in a new per-job directory under `os.tmpdir()` (`final-review-xcrun-*`, one small file, kept and named in the record and the printed report as `jobEnv.xcrun_db`), and starts every companion call, and so the job, with `xcrun_db` pointing at it, so the sandboxed shim only reads. When it made a cache it always replaces an inherited `xcrun_db` and drops an inherited `xcrun_nocache`, which makes the shim skip the cache and write anyway. Nothing else is made writable, and the sandbox, the checks and the log accounting are unchanged. If no cache could be made (not macOS, no `/usr/bin/git`, the warm-up failed), no directory is left, the job starts with the environment unchanged, including any inherited `xcrun_db` or `xcrun_nocache`, and `jobEnv` in the record and the printed report is `{ "xcrun_db": null, "reason": "..." }`; the denial lines can then still appear in the job. The other shims (`python3`, `make`, `clang`) are not warmed and can still report the denial. A companion broker that is already running for the worktree (they exit after three idle minutes) keeps the environment it was started with, so a review launched inside that window can still see the old value.
 

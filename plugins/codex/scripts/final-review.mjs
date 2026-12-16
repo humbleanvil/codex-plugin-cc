@@ -5,7 +5,7 @@
 // and prohibited-call statement are self-reported and still have to be read.
 
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -18,7 +18,27 @@ import { STATE_DIR_ENV } from "./lib/state-paths.mjs";
 import { MAX_JOB_LOG_BYTES } from "./lib/tracked-jobs.mjs";
 
 const COMPANION = fileURLToPath(new URL("./codex-companion.mjs", import.meta.url));
-const CREDIT_ROUTE = Object.freeze({ model: "gpt-6.2-sol", effort: "high" });
+// The credit route per launch mode. A full review runs at high; a re-check (--recheck-of-record) runs at
+// medium and passes the mechanical checks only against a verified full-review record (credit itself is
+// granted by whoever reads the record, never by this launcher). The mode names how the run was
+// launched, not what the prompt asks the reviewer to read.
+const CREDIT_ROUTES = Object.freeze({
+  full: Object.freeze({ model: "gpt-6.2-sol", effort: "high" }),
+  recheck: Object.freeze({ model: "gpt-6.2-sol", effort: "medium" })
+});
+// The checks a passed full run reports, in run order. A re-check reference must list exactly these.
+const FULL_RUN_CHECKS = Object.freeze([
+  "state-dir-unset-or-absolute", "credit-route", "session-id", "cwd-is-worktree-root", "worktree-clean",
+  "head-matches", "base-resolves", "prompt-file", "record-path", "launch-resolved", "finished-before-deadline",
+  "result-read", "job-thread-turn-ids", "stored-session-id", "stored-task-key", "request-matches-launch",
+  "request-is-credit-route", "write-false", "resume-last-false", "reported-model", "sandbox-read-only",
+  "job-completed", "turn-completed", "complete-answer", "isolation-mcp-disabled", "no-touched-files",
+  "log-present", "log-below-cap", "log-final-output", "log-no-prohibited-calls", "log-complete",
+  "log-call-records", "source-unchanged"
+]);
+const MAX_REFERENCE_BYTES = 4 * 1024 * 1024;
+const RECHECK_OPTION = "recheck-of-record";
+const COMMIT_ID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 const DEFAULT_TIMEOUT_MINUTES = 60;
 const WAIT_SLICE_MS = 240_000;
 const FINAL_OUTPUT_WAIT_MS = 60_000;
@@ -56,6 +76,37 @@ function check(name, passed, detail) {
 function git(cwd, args) {
   const result = spawnSync("git", ["--no-optional-locks", ...args], { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   return result.status === 0 ? result.stdout.trim() : null;
+}
+
+// "yes", "no", or { error } when git could not answer (an unknown commit exits 128): never read as "no".
+function isAncestor(cwd, ancestor, descendant) {
+  const result = spawnSync("git", ["--no-optional-locks", "merge-base", "--is-ancestor", "--end-of-options", ancestor, descendant],
+    { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  if (result.status === 0) return "yes";
+  if (result.status === 1) return "no";
+  const line = (result.stderr ?? "").trim().split("\n")[0] || result.error?.message || "no message";
+  return { error: `${result.status === null ? `signal ${result.signal ?? "unknown"}` : `status ${result.status}`}: ${line}` };
+}
+
+// The size of the change between two commits, read from git: { files, added, deleted } or { error }.
+// A binary file counts as a changed file with no lines. Renames are not detected, so a moved file
+// counts as one deleted and one added file.
+function diffSize(cwd, from, to) {
+  const result = spawnSync("git", ["--no-optional-locks", "diff", "--numstat", "--no-renames", "--no-textconv", "--no-ext-diff",
+    "--end-of-options", from, to], { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  if (result.status !== 0) {
+    const line = (result.stderr ?? "").trim().split("\n")[0] || result.error?.message || "no message";
+    return { error: `${result.status === null ? `signal ${result.signal ?? "unknown"}` : `status ${result.status}`}: ${line}` };
+  }
+  const size = { files: 0, added: 0, deleted: 0 };
+  for (const line of result.stdout.split("\n")) {
+    if (!line) continue;
+    const [added, deleted] = line.split("\t");
+    size.files += 1;
+    if (added !== "-") size.added += Number(added);
+    if (deleted !== "-") size.deleted += Number(deleted);
+  }
+  return size;
 }
 
 function withoutXcrunOverrides(env) {
@@ -129,23 +180,170 @@ function lstatOrNull(file) {
   try { return fs.lstatSync(file); } catch { return null; }
 }
 
+// Reads one regular file, not through a link, of at most `max` bytes. Returns { bytes, dev, ino } (the
+// identity of the descriptor that was read) or { reason }; every failure names its cause, and none is read
+// as "no file". The open does not block (a FIFO swapped in after the lstat is refused, not waited on) and
+// the descriptor must be the file the lstat saw.
+function readBoundedRegularFile(file, max) {
+  let entry;
+  try {
+    entry = fs.lstatSync(file);
+  } catch (error) {
+    return { reason: `cannot be read: ${error.code ?? error.message}` };
+  }
+  if (entry.isSymbolicLink()) return { reason: "is a symbolic link" };
+  if (!entry.isFile()) return { reason: "is not a regular file" };
+  let fd;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile()) return { reason: "is not a regular file" };
+    if (opened.dev !== entry.dev || opened.ino !== entry.ino) {
+      return { reason: `was replaced while it was opened: lstat saw device ${entry.dev} inode ${entry.ino}, the open got device ${opened.dev} inode ${opened.ino}` };
+    }
+    if (opened.size > max) return { reason: `is ${opened.size} bytes; at most ${max}` };
+    // One byte more than the cap, so a file that grew after the size check is still refused.
+    const buffer = Buffer.alloc(max + 1);
+    let length = 0;
+    for (;;) {
+      const read = fs.readSync(fd, buffer, length, buffer.length - length, null);
+      if (read === 0) break;
+      length += read;
+      if (length === buffer.length) return { reason: `is more than ${max} bytes; at most ${max}` };
+    }
+    return { bytes: buffer.subarray(0, length), dev: opened.dev, ino: opened.ino };
+  } catch (error) {
+    return { reason: `cannot be read: ${error.code ?? error.message}` };
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+function shown(value) {
+  return value === undefined ? "none" : JSON.stringify(value);
+}
+
+// The reason the reference does not have the shape of a passed full-review record that this launcher
+// (1.4.3 or later) writes, for a range base..H (a different commit from base, and its diff must change a file; see the diff check
+// in verifyRecheckReference) of the same worktree and base with H an earlier
+// head, or null. `opened` is the identity of the descriptor the bytes came from. Records are unsigned:
+// this proves the file is self-consistent and is the file its report names, not that its job ran; a
+// record edited to stay self-consistent passes.
+function referenceProblem(file, opened, value, { cwd, base, head }) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return `is not a JSON object: found ${Array.isArray(value) ? "an array" : value === null ? "null" : typeof value}`;
+  }
+  const full = CREDIT_ROUTES.full;
+  if (value.mode !== "full") return `mode: expected full, found ${value.mode === undefined ? "none" : value.mode}`;
+  if (Object.hasOwn(value, "reference")) return `reference: a full-review record has none; found ${JSON.stringify(value.reference)}`;
+  if (value.model !== full.model) return `model: expected ${full.model}, found ${shown(value.model)}`;
+  if (value.effort !== full.effort) return `effort: expected ${full.effort}, found ${shown(value.effort)}`;
+  const report = value.report;
+  if (report === null || typeof report !== "object" || Array.isArray(report)) return "report: missing";
+  if (report.verdict !== PASSED) return `report.verdict: expected ${PASSED}, found ${report.verdict === undefined ? "none" : report.verdict}`;
+  if (report.mode !== "full") return `report.mode: expected full, found ${report.mode === undefined ? "none" : report.mode}`;
+  if (Object.hasOwn(report, "reference")) return `report.reference: a full-review report has none; found ${JSON.stringify(report.reference)}`;
+  for (const [field, expected] of [["requestedModel", full.model], ["requestedEffort", full.effort], ["reportedModel", full.model]]) {
+    if (report[field] !== expected) return `report.${field}: expected ${expected}, found ${shown(report[field])}`;
+  }
+  for (const field of ["head", "base", "jobId", "sessionId"]) {
+    if (value[field] !== report[field]) return `${field}: record has ${shown(value[field])}, report has ${shown(report[field])}`;
+  }
+  if (typeof value.jobId !== "string" || !value.jobId) return `jobId: expected a job id, found ${shown(value.jobId)}`;
+  if (report.record?.written !== true) return `report.record.written: expected true, found ${shown(report.record?.written)}`;
+  if (typeof report.record.path !== "string") return `report.record.path: expected a path, found ${shown(report.record.path)}`;
+  // The path the report names must be the file that was read (same device and inode), not a link to it.
+  // A hard link is the same file and passes.
+  let named;
+  try {
+    named = fs.lstatSync(report.record.path);
+  } catch (error) {
+    return `report.record.path is ${shown(report.record.path)}, which cannot be read (${error.code ?? error.message}); the reference is at ${file}: moved or copied`;
+  }
+  if (named.isSymbolicLink()) return `report.record.path ${shown(report.record.path)} is a symbolic link; the reference is at ${file}: moved or copied`;
+  if (named.dev !== opened.dev || named.ino !== opened.ino) {
+    return `report.record.path ${shown(report.record.path)} is device ${named.dev} inode ${named.ino}; the reference read at ${file} is device ${opened.dev} inode ${opened.ino}: moved or copied`;
+  }
+  const listed = Array.isArray(report.checks) ? report.checks : [];
+  for (let index = 0; index < Math.max(listed.length, FULL_RUN_CHECKS.length); index += 1) {
+    const expected = FULL_RUN_CHECKS[index];
+    const found = listed[index]?.name;
+    if (found !== expected) return `checks: expected ${expected ?? "none"} at ${index}, found ${found ?? "none"}`;
+    if (listed[index].passed !== true) return `check ${found} did not pass`;
+  }
+  if (value.cwd !== cwd) return `cwd: the reference reviewed ${shown(value.cwd)}; this run uses ${cwd}`;
+  if (value.base !== base) return `base: the reference reviewed ${shown(value.base)}; this run uses ${base}`;
+  if (typeof value.head !== "string" || !COMMIT_ID.test(value.head)) return `head: expected a full commit id, found ${shown(value.head)}`;
+  // A full review with head equal to base has no commits to read; a re-check against it would cover base..--head at medium.
+  // A head that differs from base can still have an identical tree: verifyRecheckReference refuses that by the diff size.
+  if (value.head === value.base) return `head ${value.head} equals its base ${value.base}; the full review covered no change`;
+  if (value.head === head) return `head ${value.head} is --head itself; a re-check needs a commit after it`;
+  const ancestry = isAncestor(cwd, value.head, head);
+  if (ancestry === "no") return `head ${value.head} is not an ancestor of --head ${head}`;
+  if (ancestry !== "yes") return `head ${value.head} is not a commit in this repository (git ${ancestry.error})`;
+  const covered = isAncestor(cwd, value.base, value.head);
+  if (covered === "no") return `base ${value.base} is not an ancestor of head ${value.head}; the full review did not read base..head`;
+  if (covered !== "yes") return `base ${value.base} is not a commit in this repository (git ${covered.error})`;
+  return null;
+}
+
+// Returns { reference: { path, sha256, head, jobId, reviewedDiff } } or { detail: { path, sha256, reason } }.
+// The bytes are read once: the digest, the parse and every comparison come from the same buffer.
+// `reviewedDiff` is the size of base..head of the full review, read from git here, so a reader can see how
+// much that review covered; whether it covered the whole change is not checked here.
+function verifyRecheckReference(file, context) {
+  const read = readBoundedRegularFile(file, MAX_REFERENCE_BYTES);
+  if (!read.bytes) return { detail: { path: file, sha256: null, reason: read.reason } };
+  const sha256 = createHash("sha256").update(read.bytes).digest("hex");
+  let value;
+  try {
+    value = JSON.parse(read.bytes.toString("utf8"));
+  } catch (error) {
+    return { detail: { path: file, sha256, reason: `is not a JSON object: ${error.message}` } };
+  }
+  const reason = referenceProblem(file, read, value, context);
+  if (reason) return { detail: { path: file, sha256, reason } };
+  const reviewedDiff = diffSize(context.cwd, value.base, value.head);
+  if (reviewedDiff.error) {
+    return { detail: { path: file, sha256, reason: `the diff ${value.base}..${value.head} cannot be read (git ${reviewedDiff.error})` } };
+  }
+  // Identical trees (an empty commit, or a commit and its revert) give no changed file under --no-renames.
+  if (reviewedDiff.files === 0) {
+    return { detail: { path: file, sha256, reason: `the full review read an empty diff: ${value.base}..${value.head} changes no file; a re-check against it would cover a change no high review read` } };
+  }
+  return { reference: { path: file, sha256, head: value.head, jobId: value.jobId, reviewedDiff } };
+}
+
 function parseOptions(argv) {
-  const valueOptions = ["cwd", "base", "head", "prompt-file", "record", "model", "effort", "timeout-minutes"];
+  // The shared parser keeps the last of repeated options and cuts an inline value at its second "=", so
+  // both are refused here rather than silently changing which record is the reference. It also takes the
+  // single-dash spelling, so that one is counted too.
+  const given = argv.filter((token) => token === `--${RECHECK_OPTION}` || token === `-${RECHECK_OPTION}` ||
+    token.startsWith(`--${RECHECK_OPTION}=`));
+  if (given.length > 1) throw new Error(`--${RECHECK_OPTION} may be given once.`);
+  if (given[0]?.slice(RECHECK_OPTION.length + 3).includes("=")) {
+    throw new Error(`--${RECHECK_OPTION} value contains '='; use the space form.`);
+  }
+  const valueOptions = ["cwd", "base", "head", "prompt-file", "record", "model", "effort", "timeout-minutes", RECHECK_OPTION];
   const { options, positionals } = parseArgs(argv, { valueOptions });
   if (positionals.length > 0) throw new Error(`Unexpected argument: ${positionals[0]}`);
   for (const name of ["cwd", "base", "head", "prompt-file", "record"]) {
     if (!options[name]) throw new Error(`Missing required --${name}.`);
   }
+  if (options[RECHECK_OPTION] === "") throw new Error(`--${RECHECK_OPTION} needs a path.`);
   const timeoutMinutes = Number(options["timeout-minutes"] ?? DEFAULT_TIMEOUT_MINUTES);
   if (!Number.isFinite(timeoutMinutes) || timeoutMinutes <= 0) throw new Error("--timeout-minutes must be a positive number.");
+  const mode = options[RECHECK_OPTION] === undefined ? "full" : "recheck";
   return {
     cwd: path.resolve(options.cwd),
     base: options.base,
     head: options.head,
     promptFile: path.resolve(options["prompt-file"]),
     record: path.resolve(options.record),
-    model: options.model ?? CREDIT_ROUTE.model,
-    effort: options.effort ?? CREDIT_ROUTE.effort,
+    mode,
+    recheckOfRecord: mode === "recheck" ? path.resolve(options[RECHECK_OPTION]) : null,
+    model: options.model ?? CREDIT_ROUTES[mode].model,
+    effort: options.effort ?? CREDIT_ROUTES[mode].effort,
     timeoutMs: timeoutMinutes * 60_000
   };
 }
@@ -155,8 +353,10 @@ function preflight(options) {
   const stateDir = process.env[STATE_DIR_ENV];
   check("state-dir-unset-or-absolute", stateDir === undefined || path.isAbsolute(stateDir), `${STATE_DIR_ENV}=${stateDir}`);
   // Refused here, so a review that could never be credited is not dispatched at all.
-  check("credit-route", options.model === CREDIT_ROUTE.model && options.effort === CREDIT_ROUTE.effort,
-    `a credited final review uses model ${CREDIT_ROUTE.model} at effort ${CREDIT_ROUTE.effort}; got ${options.model} at ${options.effort}`);
+  const route = CREDIT_ROUTES[options.mode];
+  check("credit-route", options.model === route.model && options.effort === route.effort, options.mode === "full"
+    ? `a credited final review uses model ${route.model} at effort ${route.effort}; got ${options.model} at ${options.effort}; effort ${CREDIT_ROUTES.recheck.effort} is credited only for a re-check given --${RECHECK_OPTION}`
+    : `a credited re-check (--${RECHECK_OPTION}) uses model ${route.model} at effort ${route.effort}; got ${options.model} at ${options.effort}; a review at ${CREDIT_ROUTES.full.effort} is a full review: omit --${RECHECK_OPTION}`);
 
   const identity = inspectSessionIdentity();
   const sessionId = resolveSessionId();
@@ -171,7 +371,18 @@ function preflight(options) {
   check("head-matches", source.head === options.head, `HEAD is ${source.head}; --head must be that full id`);
   check("base-resolves", source.base === options.base, `--base must be a full commit id; it resolved to ${source.base}`);
 
-  check("prompt-file", fs.existsSync(options.promptFile) && fs.readFileSync(options.promptFile, "utf8").trim(), options.promptFile);
+  const promptText = fs.existsSync(options.promptFile) ? fs.readFileSync(options.promptFile, "utf8") : null;
+  check("prompt-file", promptText !== null && promptText.trim(), options.promptFile);
+  let reference;
+  if (options.mode === "recheck") {
+    const verified = verifyRecheckReference(options.recheckOfRecord, { cwd, base: options.base, head: options.head });
+    if (check("recheck-reference", verified.reference, verified.detail)) {
+      reference = verified.reference;
+      // Proves only that the reference head's full id appears in the prompt, not what the prompt asks.
+      check("prompt-names-reference-head", (promptText ?? "").includes(reference.head),
+        { promptFile: options.promptFile, referenceHead: reference.head });
+    }
+  }
   const recordDir = path.dirname(options.record);
   // lstat, not exists: a dangling link is an entry too, and an earlier record is never reused or replaced.
   const earlierRecord = fs.existsSync(recordDir) && Boolean(lstatOrNull(options.record));
@@ -181,7 +392,7 @@ function preflight(options) {
     ? `an earlier record exists at ${options.record}; it was left untouched and is not this run's report. Use a new --record path.`
     : "--record must be a new file, in an existing directory outside the worktree");
 
-  return checks.every((entry) => entry.passed) ? { cwd, sessionId } : null;
+  return checks.every((entry) => entry.passed) ? { cwd, sessionId, reference } : null;
 }
 
 function writeRecord(file, record) {
@@ -273,12 +484,14 @@ function checkResult(context, options, record, stored) {
   check("stored-task-key", stored?.taskKey === record.taskKey, stored?.taskKey ?? null);
   check("request-matches-launch", request.model === options.model && request.effort === options.effort,
     { model: request.model, effort: request.effort });
-  check("request-is-credit-route", request.model === CREDIT_ROUTE.model && request.effort === CREDIT_ROUTE.effort,
-    { model: request.model, effort: request.effort });
+  // The record's mode is "recheck" only when preflight verified a reference, so medium is accepted only then.
+  const route = CREDIT_ROUTES[record.mode];
+  check("request-is-credit-route", request.model === route.model && request.effort === route.effort,
+    { model: request.model, effort: request.effort, mode: record.mode });
   check("write-false", request.write === false && stored?.write === false, { write: request.write });
   check("resume-last-false", request.resumeLast === false, { resumeLast: request.resumeLast });
-  check("reported-model", selection.model === CREDIT_ROUTE.model && selection.provenance === "thread/start response",
-    { model: selection.model ?? null, provenance: selection.provenance ?? null });
+  check("reported-model", selection.model === route.model && selection.provenance === "thread/start response",
+    { model: selection.model ?? null, provenance: selection.provenance ?? null, mode: record.mode });
   check("sandbox-read-only", selection.sandbox?.type === "readOnly" && selection.sandbox.networkAccess !== true,
     selection.sandbox ?? null);
   check("job-completed", stored?.status === "completed", stored?.errorMessage ?? stored?.status ?? null);
@@ -378,7 +591,10 @@ async function main() {
         base: options.base,
         head: options.head,
         model: options.model,
-        effort: options.effort
+        effort: options.effort,
+        mode: context.reference ? "recheck" : "full",
+        // The verified full-review record, with the sha256 of the bytes that were checked.
+        ...(context.reference ? { reference: context.reference } : {})
       };
       // Exclusive create: an earlier record is never overwritten, and a run that did not create
       // the record never writes to it, so a reader of that path cannot take an earlier report for this one's.
@@ -416,6 +632,8 @@ async function main() {
       requestedModel: record.model,
       ...(record.reportedModel ? { reportedModel: record.reportedModel } : {}),
       requestedEffort: record.effort,
+      mode: record.mode,
+      ...(record.reference ? { reference: record.reference } : {}),
       ...(record.logAccounting ? { logAccounting: record.logAccounting } : {}),
       // Information, not a check: where the shim cache is, or why none was made.
       jobEnv: record.jobEnv

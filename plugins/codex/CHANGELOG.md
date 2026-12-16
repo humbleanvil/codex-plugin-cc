@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.3
+
+- Add a re-check mode to `final-review.mjs`: with `--recheck-of-record <full-review record>`, a run of `gpt-6.2-sol` at effort `medium` can pass the mechanical checks, only against a reference with the shape of a passed full-review record written from 1.4.3 on (inferred from the record) for a range of at least one commit whose diff changes at least one file, ending at an earlier head of the same worktree and base, whose full commit id the prompt names. The launcher grants no credit; the workflow that reads the record does. A full review stays `gpt-6.2-sol` at `high`. Records and reports gain `mode`, and a re-check's also `reference` (path, sha256, head, jobId, and `reviewedDiff`, the size of the full review's base..head). Records are unsigned: the launcher of the re-check records the full review's record sha256 when the full review runs.
+
 ## 1.4.2
 
 - Count job-log calls per thread, turn and item, keep model text out of log lines, and quote item ids and escape line separators in call records.

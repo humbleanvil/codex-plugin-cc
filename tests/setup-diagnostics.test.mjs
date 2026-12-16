@@ -73,7 +73,7 @@ test("read-only setup diagnostic reports bounded package and host facts without 
   const report = JSON.parse(result.stdout);
   assert.equal(report.mode, "read-only-diagnostic");
   assert.equal(report.package.name, "codex");
-  assert.equal(report.package.version, "1.4.2");
+  assert.equal(report.package.version, "1.4.3");
   assert.equal(report.package.loadedRoot, "match");
   assert.deepEqual(report.package.roleProfiles.sort(), ["architect", "implementer", "investigator", "researcher", "reviewer"]);
   assert.deepEqual(report.package.skills, ["codex:development-lead"]);
