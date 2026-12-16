@@ -177,7 +177,7 @@ test("rescue command absorbs continue semantics", () => {
   assert.match(readme, /### Packaged fork install and update/);
   assert.match(readme, /verify that `openai-codex` points to `humbleanvil\/codex-plugin-cc`/);
   assert.match(readme, /fixed older tag such as v1\.1\.0/);
-  assert.match(readme, /refreshing\nthat tag cannot deliver v1\.4\.1/);
+  assert.match(readme, /refreshing\nthat tag cannot deliver v1\.4\.2/);
   assert.match(readme, /\/plugin marketplace update openai-codex/);
   assert.match(readme, /claude plugin update codex@openai-codex/);
   assert.match(readme, /Start a new Claude Code session after the update/);

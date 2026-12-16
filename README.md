@@ -24,7 +24,7 @@ they already have.
 
 ## Install
 
-This repository is the Humble Anvil fork. This source targets bridge release 1.4.1.
+This repository is the Humble Anvil fork. This source targets bridge release 1.4.2.
 The OpenAI marketplace is a separate upstream distribution and does not provide
 this fork's packaged roles or structured model/effort selection.
 
@@ -56,11 +56,11 @@ add a second marketplace or install a parallel `codex` plugin under the same
 identity. If the registered source is upstream, use the pinned fork checkout
 above or deliberately switch the registered source before updating.
 If the fork source is pinned to a fixed older tag such as v1.1.0, refreshing
-that tag cannot deliver v1.4.1; use the pinned checkout above until you
+that tag cannot deliver v1.4.2; use the pinned checkout above until you
 deliberately select an updateable fork ref.
 
 For a first-time packaged install, use a published fork ref containing
-version 1.4.1. Pin the marketplace checkout to that branch or tag when one is
+version 1.4.2. Pin the marketplace checkout to that branch or tag when one is
 available:
 
 ```bash
@@ -69,7 +69,7 @@ available:
 ```
 
 For an existing installation whose verified source is the fork, update the
-marketplace and plugin after version 1.4.1 is available from that source:
+marketplace and plugin after version 1.4.2 is available from that source:
 
 ```bash
 # In a Claude Code session:
@@ -82,7 +82,7 @@ claude plugin update codex@openai-codex
 Start a new Claude Code session after the update to load the new package.
 
 Claude Code gives cached marketplace installs a new copy when the computed
-plugin version changes. Version 1.4.1 identifies this bridge update; confirm
+plugin version changes. Version 1.4.2 identifies this bridge update; confirm
 the fork has it before running the update. See [Anthropic's version and update
 guidance](https://code.claude.com/docs/en/plugins/host-marketplace#release-a-new-version).
 
