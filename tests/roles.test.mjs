@@ -41,7 +41,7 @@ test("packaged profile resolution honors explicit supported choices and rejects 
   assert.match(defaulted.instructions, /Claude-loaded instructions and skills do not transfer to Codex/i);
   assert.equal(defaulted.roleProfile.revision, "1.1.0");
   assert.equal(defaulted.fingerprintRequest.profile, "reviewer");
-  assert.equal(defaulted.roleProfile.packageVersion, "1.4.2");
+  assert.equal(defaulted.roleProfile.packageVersion, "1.4.3");
 
   const explicit = resolveDelegatedRole({ ...common, model: "gpt-6.1-sol", effort: "medium" });
   assert.equal(explicit.model, "gpt-6.1-sol");

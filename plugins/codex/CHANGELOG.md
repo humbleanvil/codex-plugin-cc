@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.3
+
+- Add a re-check mode to `final-review.mjs`: `--recheck-of-record <full-review record>` credits `gpt-6.2-sol` at effort `medium`, only against a verified passed full-review record of 1.4.3 or later for an earlier head of the same worktree and base, whose full commit id the prompt names. A full review stays `gpt-6.2-sol` at `high`. Records and reports gain `mode`, and a re-check's also `reference` (path, sha256, head, jobId).
+
 ## 1.4.2
 
 - Count job-log calls per thread, turn and item, keep model text out of log lines, and quote item ids and escape line separators in call records.
